@@ -2,9 +2,21 @@
 
 llm:
   generator:
-    provider: gemini
-    model: gemini-3.6-flash
-    temperature: 0.9
+    # Gemini (both keys) ran out of prepayment credits; OpenAI still has
+    # balance, so generation runs there for now too -- switchable via this
+    # one field (agents/generator.py dispatches on it; see
+    # agents/generator_gemini.py / agents/generator_openai.py).
+    provider: openai
+    model: gpt-5.6-luna
+    # OpenAI's newer reasoning-tier models reject any non-default temperature
+    # (only 1 is accepted) -- leave null so agents/generator_openai.py omits
+    # the parameter entirely rather than risk a rejected request.
+    temperature: null
+    # Starting point matching the judge's pre-merged-pool sizing; unverified
+    # for generation specifically -- validate with a small live test before
+    # trusting this on a full run (reasoning-tier models can silently consume
+    # the whole budget on hidden reasoning before any visible output, as
+    # happened with the judge at 16384 on the larger merged-pool chunks).
     max_output_tokens: 16384
   judge:
     # Both Gemini keys (generator + judge) ran out of prepayment credits.
@@ -53,6 +65,18 @@ pipeline:
   # this (and lower judge_batch_job_max_chunks proportionally to keep the
   # combined reservation under the cap) if OpenAI's queue tolerates more.
   judge_max_concurrent_jobs: 2
+  # Same reasoning as judge_batch_job_max_chunks/judge_max_concurrent_jobs,
+  # now that generation is also on OpenAI: 30 chunks/job x 2 concurrent jobs
+  # at ~7,000 prompt + 16,384 max_output tokens/chunk reserves ~1.4M tokens
+  # total, comfortably under the 2M cap. Unverified for generation
+  # specifically -- validate live before a full run.
+  generation_batch_job_max_chunks: 30
+  generation_max_concurrent_jobs: 2
+  # Used only by `main.py --sync` (the non-batch-API fallback, for when a
+  # provider's Batch API is unavailable): number of word-batches processed
+  # concurrently via plain synchronous calls, thread-pooled since these are
+  # independent I/O-bound HTTP requests.
+  sync_max_workers: 5
 
 paths:
   input_file: input/merged_dataset_total_words.csv
