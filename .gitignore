@@ -4,6 +4,10 @@
 # python
 __pycache__/
 *.pyc
+.venv/
+
+# local tooling
+.claude/
 
 # logs
 logs/
