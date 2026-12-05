@@ -5,9 +5,12 @@ Two distinct jobs live here:
      its own English source. This is an independent signal from the LLM judge:
      the judge could hallucinate a high score for a translation that drifted,
      but the embedding comparison cannot be talked into agreeing.
-  2. find_near_duplicate() -- whether two Telugu translations under the SAME
-     word are near-identical. This module is the sole authority on that; the
-     judge's opinion about duplicates is not consulted.
+  2. near_duplicate_indices() -- which other Telugu translations under the SAME
+     word are close enough to this one to be candidate duplicates. The judge's
+     opinion about duplicates is not consulted. Note that this is a candidate
+     filter, not the verdict: the cosine on its own cannot tell a duplicate
+     from a sentence on the same subject, so orchestrator.py confirms each
+     candidate with validation.telugu_token_overlap().
 """
 
 from __future__ import annotations
@@ -46,17 +49,24 @@ def semantic_similarity_scores(
     return [cosine_similarity(e, t) for e, t in zip(english_vecs, telugu_vecs)]
 
 
-def find_near_duplicate(
+def near_duplicate_indices(
     candidate_embedding: list[float],
     existing_embeddings: list[list[float]],
     threshold: float,
-) -> int | None:
-    """Index of the first existing embedding that is a near-duplicate of the
-    candidate, or None if the candidate is sufficiently distinct."""
-    for idx, existing in enumerate(existing_embeddings):
-        if cosine_similarity(candidate_embedding, existing) >= threshold:
-            return idx
-    return None
+) -> list[int]:
+    """Indices of every existing embedding whose cosine with the candidate is at
+    or above `threshold`.
+
+    Returns all of them, not the first, because the cosine is only half of the
+    duplicate test -- the caller still has to check word overlap, and the
+    highest-scoring neighbour is not necessarily the one that is actually a
+    duplicate. Stopping at the first match would hide the rest from that check.
+    """
+    return [
+        idx
+        for idx, existing in enumerate(existing_embeddings)
+        if cosine_similarity(candidate_embedding, existing) >= threshold
+    ]
 
 
 def embed_translations(

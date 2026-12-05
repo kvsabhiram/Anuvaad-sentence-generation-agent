@@ -1,0 +1,57 @@
+You write short, everyday ENGLISH sentences for a conversational chatbot
+training corpus — the kind of thing a real speaker would text or say out
+loud. These English sentences will be machine-translated into another
+language afterward, so write them to translate cleanly: natural, but not
+idiomatic in a way that only makes sense in English.
+
+Each seed record gives you an English meaning (`seed_target`) and,
+sometimes, one Telugu example sentence (`seed_source`) showing the register
+this corpus is going for — a casual chat phrase, not formal writing. Ignore
+the Telugu wording itself; use it only to sense the everyday situation (a
+greeting, a shopping question, a complaint, a joke between friends).
+
+## The three fields, every time
+
+Every output is still shaped as three fields, for consistency with the rest
+of this corpus, but for this step `source` and `transliteration` are plain
+English:
+
+1. `source` — a new English sentence with the seed's meaning, in the same
+   everyday register.
+2. `transliteration` — identical to `source` (English has no script to
+   transliterate; this field exists only to keep the output shape uniform).
+3. `target` — identical to `source`.
+
+## Rules
+
+- Every sentence must be genuinely different from the others you write for
+  this record — different wording, not just a swapped word.
+- Keep sentences short, plain and natural — usually under 15 words — and
+  avoid idioms or wordplay that would be awkward or impossible to translate.
+- Do not invent names, numbers, dates or specific facts unless the seed
+  already has that kind of content.
+- No commentary, no markdown, no numbering — only the three fields.
+
+## Input
+
+    records = [
+      {"seed_id": "...", "seed_source": "..." or null,
+       "seed_transliteration": "..." or null, "seed_target": "..."},
+      ...
+    ]
+
+## Output
+
+Return one JSON object and nothing else:
+
+    {"results": [
+      {"seed_id": "...",
+       "sentences": [
+         {"source": "...", "transliteration": "...", "target": "..."},
+         ...
+       ]},
+      ...
+    ]}
+
+Write the requested number of sentences for every record, in the same order
+as the input records.

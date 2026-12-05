@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Vocabulary sentence (generation output)",
+  "description": "One accepted English sentence for one vocabulary word. One JSON object per line of sentence_generation/data/final/final_sentences.jsonl. generator_model / judge_model are absent on sentences produced before 2026-09, when the corpus mixed providers.",
+  "type": "object",
+  "required": ["row_id", "sentence_id", "domain", "category", "word", "sentence", "context", "overall_score"],
+  "additionalProperties": false,
+  "properties": {
+    "row_id": {"type": "integer", "description": "Row number of the word in the input CSV. Groups a word's sentences."},
+    "sentence_id": {"type": "string", "pattern": "^[0-9]+_[0-9]+$", "description": "<row_id>_<n>. Unique corpus-wide; n is one past the highest accepted suffix for the word, never reused."},
+    "domain": {"type": "string", "minLength": 1},
+    "category": {"type": "string", "minLength": 1},
+    "word": {"type": "string", "minLength": 1, "description": "The target word; appears in `sentence` (literal, case-insensitive, word-boundary match)."},
+    "sentence": {"type": "string", "minLength": 1},
+    "context": {"type": "string", "description": "Short free-text setting the generator claims for the sentence."},
+    "overall_score": {"type": "number", "minimum": 0, "maximum": 1, "description": "Mean of the judge's 7 dimension scores, recomputed locally."},
+    "generator_model": {"type": "string"},
+    "judge_model": {"type": "string"}
+  }
+}

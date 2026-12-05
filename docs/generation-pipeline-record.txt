@@ -1,3 +1,15 @@
+NOTE ON THIS DOCUMENT
+This is the engineering record of how the first generation corpus (158,490
+sentences for 15,490 vocabulary words) was built, written as the work happened.
+It is kept because the *reasoning* is the valuable part -- why each gate exists
+and which failure produced it -- not because the code still looks exactly like
+this. Since it was written, generation moved from OpenAI / Gemini Developer API
+to Gemini on Vertex AI, the provider-specific files it mentions
+(agents/generator_openai.py and friends) were folded into a single provider,
+input/merged_dataset_total_words.csv became input/words.csv, and the pipeline
+gained the chat and entity tracks. See ../README.md and architecture.md for the
+current layout.
+
 ================================================================================
 SYNTHETIC SENTENCE GENERATION PIPELINE -- FLOW RECORD
 Project: Sentence_Generation_Agent
@@ -364,3 +376,46 @@ a log file, specifically so they would survive those restarts.
 ================================================================================
 END OF RECORD
 ================================================================================
+
+
+===============================================================================
+ADDENDUM -- 2026-09-17: sentence_id collisions found and repaired
+===============================================================================
+
+WHAT WAS WRONG
+  70 sentence_ids in the final corpus each named TWO different sentences
+  (158,490 rows but only 158,420 unique ids), spread over 65 words.
+
+  Cause: each generation round numbered its candidates from
+  len(accepted) + 1, which assumes a word's accepted ids have no gaps. They
+  do have gaps wherever the judge rejected a candidate mid-sequence (6,494
+  words). Example, word 147 "Limited Stock": round 1 accepted only its 3rd
+  candidate (147_3); round 2 therefore numbered from 2, and accepted its own
+  147_3 as well.
+
+  Downstream effect: sentence_translation keys its state by sentence_id, so
+  each collision would have paired a Telugu translation with the wrong
+  English sentence.
+
+WHAT WAS DONE
+  - Code: next_sentence_suffix now numbers from one past the highest
+    accepted suffix, so no id can be re-minted (pipeline/state.py).
+  - Data: the 70 later-accepted sentences were renamed to the next free id
+    for their word (e.g. 147_3 -> 147_6). The earlier sentence keeps its id.
+    No sentence text or any other field changed; the other 158,420 rows keep
+    their ids; row order is unchanged. Verified: exactly 70 lines differ in
+    final_sentences.jsonl, and only in sentence_id.
+  - sentence_translation/input/english_sentences.jsonl was refreshed from
+    the repaired corpus (it is a copy of final_sentences.jsonl).
+
+BACKUPS (pre-repair, byte-identical to the originals)
+  sentence_generation/data/state.pre-id-repair.json
+  sentence_generation/data/final/final_sentences.pre-id-repair.jsonl
+  sentence_generation/data/final/final_sentences.pre-id-repair.xlsx
+  sentence_translation/input/english_sentences.pre-id-repair.jsonl
+
+ALSO CHANGED ON 2026-09-17
+  Generation and judging moved from the OpenAI / Gemini Developer API
+  (api-key auth) to Gemini on Vertex AI (Application Default Credentials,
+  a GCP project billed to Vertex credits). The corpus above was produced before that move and
+  is unaffected by it. See README.md and config/config.yaml.

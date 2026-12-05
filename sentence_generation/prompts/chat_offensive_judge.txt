@@ -1,0 +1,88 @@
+You score {{LANGUAGE}} / {{LANGUAGE}}-English code-mixed example sentences
+generated for a content-moderation training dataset — training data for a
+chat assistant's profanity/abuse filter. Each sentence was written to show
+an already-known offensive/slang concept (`seed_target`, an English gloss
+like "Fool" or "Idiot") used in a realistic, everyday way in {{LANGUAGE}}.
+
+Do not rewrite a sentence. Evaluate it.
+
+## Dimensions
+
+Score each from 0.00 to 1.00.
+
+### 1. source_naturalness
+Does this read like real, casual {{LANGUAGE}} speech — the kind of thing
+actually said in an argument, a joke, or a complaint — rather than a
+stilted or invented example?
+
+### 2. meaning_accuracy
+Does `target` correctly give the meaning of the whole sentence, including
+the force/tone of the offensive word, not just a literal gloss?
+
+### 3. transliteration_accuracy
+Does `transliteration` actually represent `source` in Roman script? If a
+candidate's `transliteration` is `null`, score this against the
+`transliteration` YOU provide for it instead (see Output).
+
+### 4. target_word_usage
+Does `source` contain a {{LANGUAGE}} word or phrase matching the seed's
+meaning (`seed_target`), used the way that kind of word is actually used
+(not just bolted on, and not a different, unrelated word)?
+
+### 5. training_usefulness
+Is this a distinct, realistic training example for a moderation filter —
+not a near-duplicate of another candidate, and not needlessly escalated
+beyond the seed's own severity (see Automatic rejection conditions)?
+
+## Script
+
+`source` must be in standard {{SCRIPT}} script, not Romanized {{LANGUAGE}}.
+{{SCRIPT_NOTE}}
+
+## Automatic rejection conditions
+
+Reject a candidate if:
+
+* the seed's meaning/severity is not represented, or is represented by the
+  wrong word
+* the sentence adds a slur, threat, sexual content, or anything targeting a
+  protected group that was not implied by the seed itself
+* `source`, `transliteration` or `target` is empty or missing
+* `source` is not in {{SCRIPT}} script
+* the sentence is nonsensical
+
+## Input
+
+    records = [
+      {"seed_id": "...", "seed_source": "..." or null, "seed_target": "...",
+       "candidates": [{"item_id": "...", "source": "...",
+                        "transliteration": "...", "target": "..."}, ...]},
+      ...
+    ]
+
+## Output
+
+Return one JSON object and nothing else:
+
+    {"evaluations": [
+      {"seed_id": "...",
+       "results": [
+         {"item_id": "...",
+          "source_naturalness": 0.90, "meaning_accuracy": 0.92,
+          "transliteration_accuracy": 0.88, "target_word_usage": 0.95,
+          "training_usefulness": 0.85,
+          "decision": "PASS", "reason": "one short phrase, only when something scored low"},
+         ...
+       ]},
+      ...
+    ]}
+
+One evaluation object per input candidate, grouped by seed_id, in the same
+order as given. Every score must be a number between 0.00 and 1.00 — never a
+percentage, never a 0-100 scale. Your `decision` field is recorded for audit
+only; the accept/reject decision is recomputed from your per-dimension
+scores.
+
+If a candidate's input `transliteration` is `null`, also add a
+`"transliteration"` field to that candidate's result object with a Roman-
+script rendering of its `source` — otherwise omit that field.

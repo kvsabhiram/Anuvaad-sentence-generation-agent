@@ -1,0 +1,123 @@
+# Entity corpus configuration -- the 42,000-sentence extension.
+#
+# =============================================================================
+# WHAT THIS BUILDS
+# =============================================================================
+# 42,000 English sentences built around exact strings (entities) that must
+# survive translation into Telugu: URLs, emails, currencies, dates, times,
+# user IDs, numbers and phone numbers. 5,250 per category.
+#
+# 12% of them carry THREE TO SIX entity types in one sentence. Preserving one
+# entity through translation is easy; preserving six without dropping, swapping
+# or reformatting them is the failure mode that actually bites, and only mixed
+# sentences teach it.
+#
+# The entities themselves are synthesised in code (entities/synth.py), not by a
+# model. That is what makes entity preservation a deterministic check rather
+# than a judged one -- the pipeline knows the exact string it planted.
+#
+# WHICH MODEL DOES WHAT -- deliberately not the same model:
+#   GENERATION ... gemini-3.5-flash-lite   writes the sentence around the entity
+#   JUDGING ...... gemini-3.7-flash        scores it, thinking LOW
+# entities/agent.py refuses to start if these ever match.
+# =============================================================================
+
+vertex:
+  project: "${GOOGLE_CLOUD_PROJECT}"
+  # MUST be `global`. Gemini 3.x models 404 in single regions like us-central1.
+  location: global
+
+execution:
+  max_workers: 16
+  chunk_retry_passes: 3
+  retry_pass_pause_seconds: 60
+  extra_rounds: 2
+  save_every_chunks: 25
+  # google-genai sets no request timeout by default, so a hung connection would
+  # block a worker thread silently forever.
+  request_timeout_seconds: 300
+
+entities:
+  # 5,250 per category x 8 categories = 42,000, taking the corpus to 200,490.
+  per_category: 5250
+  # Share of each category's items that combine several entity types. 0.12 sits
+  # inside the 10-15% band asked for and divides evenly across all eight
+  # categories, so every category gets exactly 630 multi items.
+  multi_fraction: 0.12
+  min_entities_per_multi: 3
+  max_entities_per_multi: 6
+  # Seed for entity synthesis and composition. Fixed, so the corpus is
+  # reproducible: the same seed rebuilds the identical 42,000 work items.
+  seed: 20260918
+
+  # How many accepted sentences may share one masked template within a
+  # category. Masking replaces each entity with <CATEGORY>, so "call me at
+  # +91 98765 43210" and "call me at +91 77123 45678" are the SAME template.
+  # Without a cap a category can fill up with one phrasing wearing 5,250
+  # different numbers, which teaches the model that phrasing and nothing else.
+  # A cap rather than a ban: a few sentences sharing a common English phrasing
+  # is normal, and forbidding it would reject good sentences for being ordinary.
+  max_per_template: 3
+
+  # 1 generation attempt, plus 1 retry. Unlike the word pipeline there is no
+  # second tier: a failed entity sentence is re-asked of the same model with the
+  # same entity, because the entity is fixed and only the phrasing can change.
+  max_attempts_per_item: 2
+  batch_size: 20000
+
+  generator:
+    provider: gemini-vertex
+    model: gemini-3.5-flash-lite
+    temperature: null
+    max_output_tokens: 16384
+    # Items per request. Smaller than the word pipeline's because a multi-entity
+    # record carries up to six entity strings plus a scenario.
+    chunk_size: 20
+
+  judge:
+    provider: gemini-vertex
+    # Deliberately NOT the generator model.
+    model: gemini-3.7-flash
+    temperature: null
+    max_output_tokens: 32768
+    chunk_size: 15
+    # Gemini 3.x enum form. gemini-2.5 and earlier take the integer
+    # `thinking_budget` instead; sending the wrong one is accepted silently and
+    # then truncates responses mid-JSON.
+    thinking_level: LOW
+
+# Recomputed locally in entities/run.py from the judge's per-dimension scores.
+# The judge's own `decision` field is audit-only and never trusted.
+#
+# NOT YET MEASURED. Deliberately a little below the word pipeline's 0.85-0.90:
+# that pipeline stranded 120 words -- "Cousin Brother", "Loose Motion",
+# "Marriage Anniversary" -- because its judge scored correct Indian English as
+# unnatural at 0.45 and the thresholds left no room to absorb it. The entity
+# judge prompt now names Indian English as the target variety, but until that is
+# measured the thresholds should not also be brittle. Pilot before the full run
+# and check what `naturalness` is actually scoring.
+entity_judge_thresholds:
+  entity_integration: 0.85
+  grammar: 0.85
+  naturalness: 0.80
+  scenario_fit: 0.75
+  translatability: 0.80
+  training_usefulness: 0.80
+
+retry:
+  # Vertex answers sustained load with 429, which clears on its own.
+  # Permanent failures (bad credentials, unknown model, 4xx) are not retried --
+  # see pipeline/retry.py.
+  max_api_attempts: 6
+  base_backoff_seconds: 2.0
+  max_backoff_seconds: 60.0
+
+paths:
+  prompts_dir: prompts
+  state_file: data/entities/state.json
+  out_dir: data/entities
+  logs_dir: logs
+
+logging:
+  level: INFO
+  file: entities.log

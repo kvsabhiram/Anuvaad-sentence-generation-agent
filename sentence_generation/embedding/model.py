@@ -8,15 +8,30 @@ free matters at 15k+ word scale.
 
 from __future__ import annotations
 
-import torch
-from sentence_transformers import SentenceTransformer
+import logging
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # heavy: imported lazily in _get_model so the rest of the
+    from sentence_transformers import SentenceTransformer  # pipeline (and its tests) loads without torch
+
+logger = logging.getLogger("embedding.model")
 
 _model_cache: dict[str, SentenceTransformer] = {}
 
 
 def _get_model(model_name: str) -> SentenceTransformer:
     if model_name not in _model_cache:
+        import torch
+        from sentence_transformers import SentenceTransformer
+
         device = "cuda" if torch.cuda.is_available() else "cpu"
+        logger.info("loading embedding model %s on %s", model_name, device)
+        if device == "cpu":
+            # Not fatal, but many times slower, and while embeddings run the API
+            # worker pool sits idle. Usually a torch build newer than the NVIDIA
+            # driver supports.
+            logger.warning("CUDA is unavailable; embeddings will run on CPU (torch %s, CUDA build %s)",
+                           torch.__version__, torch.version.cuda)
         _model_cache[model_name] = SentenceTransformer(model_name, device=device)
     return _model_cache[model_name]
 

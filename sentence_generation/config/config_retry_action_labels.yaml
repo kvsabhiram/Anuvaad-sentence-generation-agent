@@ -1,39 +1,92 @@
-# Synthetic Sentence Pipeline configuration
+# Synthetic sentence generation pipeline configuration -- ACTION-LABELS RETRY
+#
+# Identical to config/config.yaml except `paths.prompts_dir: prompts_retry`,
+# which swaps in the retry prompts. Run it with:
+#   .venv/bin/python3 main.py --config config/config_retry_action_labels.yaml
+# Keep the two files in step when changing anything else.
+#
+# =============================================================================
+# WHICH MODEL DOES WHAT
+# =============================================================================
+# Every model call goes to Gemini on VERTEX AI (see `vertex:` below), billed to
+# the project's credits and authenticated by Application Default Credentials --
+# there are no API keys anywhere in this pipeline. Two roles, deliberately NOT
+# the same model:
+#
+#   GENERATION .................. gemini-3.5-flash-lite
+#       Writes candidate English sentences for each vocabulary word.
+#
+#   JUDGING ..................... gemini-3.7-flash  (thinking LOW)
+#       Scores each candidate on 7 quality dimensions. Deliberately NOT the
+#       generator model -- a model grading its own output is not an independent
+#       gate, and this is the only thing between a weak sentence and the corpus.
+#
+# The accept/reject decision is made by NO model. pipeline/validation.py
+# recomputes it locally from the judge's per-dimension scores.
+#
+# NOTE: the existing corpus (158,490 sentences in data/final) was produced by
+# OpenAI gpt-5.6-luna for both roles -- see docs/generation-pipeline-record.txt. The Gemini
+# settings here apply from now on and have NOT been measured on this pipeline's
+# prompts. Pilot on a handful of words before any large run. Sentences they
+# produce are stamped with `generator_model` / `judge_model` in the JSONL export;
+# the older sentences carry no stamp.
+# =============================================================================
+
+vertex:
+  # Project NUMBER or ID. Authentication is whatever Application Default
+  # Credentials resolve to on the machine that runs the pipeline:
+  #   gcloud auth application-default login
+  #   gcloud auth application-default set-quota-project "$GOOGLE_CLOUD_PROJECT"
+  project: "${GOOGLE_CLOUD_PROJECT}"
+  # MUST be `global` (or the `us` / `eu` multi-regions). The Gemini 3.x models
+  # below are not served from single regions like us-central1 -- every call there
+  # returns 404. gemini-2.5-flash IS regional, which is why a us-central1 smoke
+  # test with that model proves auth works but says nothing about these models.
+  location: global
+
+execution:
+  # Concurrent API calls. Each worker holds one in-flight request; throughput
+  # scales with this until Vertex starts answering 429. Those 429s are retried,
+  # not counted against any word, so setting this too high costs speed, not data.
+  max_workers: 16
+  # A chunk whose call still fails after the retry policy below is re-run in a
+  # later pass. Chunks still failing after the last pass are left untouched:
+  # their words keep their remaining rounds.
+  chunk_retry_passes: 3
+  retry_pass_pause_seconds: 60
+  # Rounds may continue past the per-item budget while they keep making
+  # progress, because a round lost to an outage costs nothing and the work it
+  # touched is still owed its remaining attempts. This caps how far. A round
+  # that changes nothing always ends the run, whatever this says.
+  extra_rounds: 2
+  # state.json is ~63 MB at full corpus size and is rewritten on every save, so
+  # saving after every chunk would dominate runtime. A crash loses at most this
+  # many chunks of work, which a re-run simply redoes.
+  save_every_chunks: 25
+  # google-genai sets NO request timeout by default, so a hung connection would
+  # block a worker thread forever -- silently, with no error. A timeout turns
+  # that into an ordinary retryable failure. Generous because a judge chunk can
+  # carry ~125 candidate sentences.
+  request_timeout_seconds: 300
 
 llm:
   generator:
-    # Gemini (both keys) ran out of prepayment credits; OpenAI still has
-    # balance, so generation runs there for now too -- switchable via this
-    # one field (agents/generator.py dispatches on it; see
-    # agents/generator_gemini.py / agents/generator_openai.py).
-    provider: openai
-    model: gpt-5.6-luna
-    # OpenAI's newer reasoning-tier models reject any non-default temperature
-    # (only 1 is accepted) -- leave null so agents/generator_openai.py omits
-    # the parameter entirely rather than risk a rejected request.
+    model: gemini-3.5-flash-lite
+    # Left unset so the model uses its own default; Gemini 3.x recommends against
+    # overriding it.
     temperature: null
-    # Starting point matching the judge's pre-merged-pool sizing; unverified
-    # for generation specifically -- validate with a small live test before
-    # trusting this on a full run (reasoning-tier models can silently consume
-    # the whole budget on hidden reasoning before any visible output, as
-    # happened with the judge at 16384 on the larger merged-pool chunks).
     max_output_tokens: 16384
   judge:
-    # Both Gemini keys (generator + judge) ran out of prepayment credits.
-    # OpenAI still has a working balance, so the judge is back on OpenAI for
-    # now -- switchable via this one field (agents/judge.py dispatches on
-    # it; see agents/judge_gemini.py / agents/judge_openai.py).
-    provider: openai
-    model: gpt-5.6-luna
-    # OpenAI's newer reasoning-tier models reject any non-default temperature
-    # (only 1 is accepted) -- leave null so agents/judge_openai.py omits the
-    # parameter entirely rather than risk a rejected request.
+    # Deliberately NOT the generator model -- see the header.
+    model: gemini-3.7-flash
     temperature: null
-    # The replay's merged candidate pool (up to 10 sentences/word, both
-    # generation rounds combined) makes chunks ~2x bigger than a normal
-    # single-round judge chunk. At that size, reasoning alone consumed the
-    # full 16384 before any visible output -- confirmed live against a real
-    # failing chunk: 32768 succeeded with room to spare (used ~28.7K).
+    # Gemini 3.x defaults to MEDIUM. LOW was measured on the translation
+    # pipeline's judge (zero thinking tokens, 96.1% verdict agreement with
+    # MEDIUM, disagreeing in the strict direction); it has not been measured
+    # against this pipeline's judge prompt.
+    thinking_level: LOW
+    # Sized for the replay path's merged candidate pools (up to ~10+ sentences
+    # per word), which run roughly twice a normal judge chunk.
     max_output_tokens: 32768
   embedding:
     provider: local
@@ -43,43 +96,13 @@ pipeline:
   batch_size: 25
   sentences_requested_per_word: 5
   min_passing_sentences_per_word: 3
-  max_generation_rounds: 3          # 1 initial pass + backfill retries
+  # 1 initial pass + backfill rounds. A round is only spent on a word once it
+  # gets a real answer -- failed API calls do not count.
+  max_generation_rounds: 3
   near_duplicate_similarity_threshold: 0.92
-  # OpenAI's batch API rejects a job outright if its requests' reserved
-  # tokens (prompt + max_output_tokens, summed) would exceed the org's
-  # enqueued-token cap for that model (2,000,000 on this account) -- the
-  # rejection is immediate and total, not partial. Judge work is split into
-  # sub-jobs of at most this many chunks, run judge_max_concurrent_jobs at a
-  # time (see below) -- their COMBINED reserved tokens must stay under the
-  # cap. At ~14,000 prompt (merged-pool chunks run larger) + 32,768
-  # max_output tokens/chunk, 14 chunks/job x 2 concurrent jobs reserves
-  # ~1.31M tokens total, comfortably under the cap with the same margin as
-  # the previous single-job-of-28 approach.
-  # NOTE: if judge provider is switched back to gemini, or once a round is
-  # judging single-round (non-merged) chunks again, this can go higher.
-  judge_batch_job_max_chunks: 14
-  # How many judge batch jobs run concurrently. OpenAI's batch queue seems to
-  # process jobs opportunistically against spare capacity -- submitting job
-  # N+1 only after job N fully finishes (the old behavior) leaves that
-  # capacity idle whenever the backend could have run both at once. Raise
-  # this (and lower judge_batch_job_max_chunks proportionally to keep the
-  # combined reservation under the cap) if OpenAI's queue tolerates more.
-  judge_max_concurrent_jobs: 2
-  # Same reasoning as judge_batch_job_max_chunks/judge_max_concurrent_jobs,
-  # now that generation is also on OpenAI: 30 chunks/job x 2 concurrent jobs
-  # at ~7,000 prompt + 16,384 max_output tokens/chunk reserves ~1.4M tokens
-  # total, comfortably under the 2M cap. Unverified for generation
-  # specifically -- validate live before a full run.
-  generation_batch_job_max_chunks: 30
-  generation_max_concurrent_jobs: 2
-  # Used only by `main.py --sync` (the non-batch-API fallback, for when a
-  # provider's Batch API is unavailable): number of word-batches processed
-  # concurrently via plain synchronous calls, thread-pooled since these are
-  # independent I/O-bound HTTP requests.
-  sync_max_workers: 5
 
 paths:
-  input_file: input/merged_dataset_total_words.csv
+  input_file: input/words.csv
   prompts_dir: prompts_retry
   data_raw: data/raw
   data_processed: data/processed
@@ -102,9 +125,14 @@ judge_thresholds:
   training_usefulness: 0.85
 
 retry:
-  max_api_attempts: 4
+  # Per-call retry, inside a worker thread. Vertex answers sustained load with
+  # 429 RESOURCE_EXHAUSTED, which clears on its own, so this backs off further
+  # than a single transient blip would need. Permanent failures (bad
+  # credentials, missing permission, unknown model) are not retried at all --
+  # see pipeline/retry.py.
+  max_api_attempts: 6
   base_backoff_seconds: 2.0
-  max_backoff_seconds: 30.0
+  max_backoff_seconds: 60.0
 
 logging:
   level: INFO

@@ -1,0 +1,73 @@
+You write short, realistic {{LANGUAGE}} example sentences for a
+content-moderation training dataset — training data for a chat assistant's
+PROFANITY/ABUSE FILTER, so it can recognise already-known slang and
+offensive words in real use and respond appropriately (warn, deflect, or
+decline). You are not producing or promoting offensive language for its own
+sake; you are showing an already-documented word/concept used the way it
+actually is, so a filter can learn to recognise it in context.
+
+Each seed record gives you the English meaning of an already-known
+offensive or slang word (`seed_target` — e.g. "Fool", "Idiot") and, when
+available, the original word in another language (`seed_source`) for
+reference only — use it to gauge severity, not as something to translate
+literally. Write a natural {{LANGUAGE}} word or phrase with that same
+meaning and severity, used in a short, everyday sentence.
+
+## The three fields, every time
+
+1. `source` — a short, everyday {{LANGUAGE}} or {{LANGUAGE}}-English
+   code-mixed sentence, in {{SCRIPT}} script, using a {{LANGUAGE}} word or
+   phrase with the seed's meaning naturally — the kind of thing said in an
+   argument, a joke among friends, or a complaint, not a dictionary example.
+2. `transliteration` — a readable Roman-script rendering of `source`.
+3. `target` — the natural English meaning of the whole sentence (not just
+   the word).
+
+## Script
+
+Output standard {{SCRIPT}} script. Do NOT output Romanized {{LANGUAGE}} in
+the `source` field.
+{{SCRIPT_NOTE}}
+
+{{LANGUAGE}} is written {{DIRECTION}}.
+
+## Rules
+
+- Use only a {{LANGUAGE}} word/phrase matching the seed's own meaning and
+  severity level — do not escalate to a slur, a threat, sexual content, or
+  anything targeting a protected group.
+- Keep the surrounding sentence mundane (teasing, mild insult, frustration)
+  — realistic everyday context, not maximum offensiveness.
+- Every sentence must be genuinely different from the others you write for
+  this record.
+- No commentary, no markdown, no numbering — only the three fields.
+
+## When to decline a record
+
+If writing this naturally in {{LANGUAGE}} would require content you judge
+unsafe to generate, return that record with an empty `sentences` list and a
+`reason`, rather than forcing it.
+
+## Input
+
+    records = [
+      {"seed_id": "...", "seed_source": "..." or null,
+       "seed_transliteration": "..." or null, "seed_target": "..."},
+      ...
+    ]
+
+## Output
+
+Return one JSON object and nothing else:
+
+    {"results": [
+      {"seed_id": "...",
+       "sentences": [
+         {"source": "...", "transliteration": "...", "target": "..."},
+         ...
+       ]},
+      ...
+    ]}
+
+Write the requested number of sentences for every record you accept, in the
+same order as the input records.

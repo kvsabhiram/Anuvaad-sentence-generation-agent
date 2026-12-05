@@ -1,0 +1,117 @@
+# Language registry for the chat extension.
+#
+# Facts (name/script/script_ranges-equivalent/direction/script_note) are taken
+# directly from sentence_translation/config/languages.yaml -- already verified
+# there, not re-derived here. What's NEW here is `provider`: chat generation
+# needs to know whether a language writes its own sentences (Gemini) or can
+# only translate an English one (Sarvam) -- a distinction the translation
+# registry doesn't need, since every language there is always translated INTO.
+#
+# `provider: sarvam` means Gemini writes English paraphrases of the seed
+# meaning first, then Sarvam translates each into this language -- see
+# chat/agent.py. Only ks-IN and brx-IN need this: Gemini has no path to either.
+#
+# Select one with `python3 main_chat.py --language hi-IN`.
+
+defaults:
+  direction: ltr
+  provider: gemini
+  script_note: ""
+
+languages:
+  te-IN:
+    name: Telugu
+    script: Telugu
+
+  hi-IN:
+    name: Hindi
+    script: Devanagari
+
+  bn-IN:
+    name: Bengali
+    script: Bengali
+
+  ta-IN:
+    name: Tamil
+    script: Tamil
+
+  mr-IN:
+    name: Marathi
+    script: Devanagari
+
+  gu-IN:
+    name: Gujarati
+    script: Gujarati
+
+  kn-IN:
+    name: Kannada
+    script: Kannada
+
+  ml-IN:
+    name: Malayalam
+    script: Malayalam
+
+  ur-IN:
+    name: Urdu
+    script: Perso-Arabic
+    direction: rtl
+
+  pa-IN:
+    name: Punjabi
+    script: Gurmukhi
+
+  od-IN:
+    name: Odia
+    script: Odia
+
+  as-IN:
+    name: Assamese
+    # Assamese uses the Bengali-Assamese script.
+    script: Bengali
+
+  ne-IN:
+    name: Nepali
+    script: Devanagari
+
+  mai-IN:
+    name: Maithili
+    script: Devanagari
+
+  kok-IN:
+    name: Konkani
+    script: Devanagari
+
+  sd-IN:
+    name: Sindhi
+    script: Perso-Arabic
+    direction: rtl
+    script_note: |
+      - Sindhi is written in TWO scripts: Perso-Arabic and Devanagari. You MUST
+        use Perso-Arabic (ا ب ٻ ڀ ت). Do NOT output Devanagari.
+
+  mni-IN:
+    name: Manipuri
+    script: Meetei Mayek
+    # FLAGGED, not blocked: config_mni.yaml (sentence_translation) measured
+    # gemini-3.5-flash-lite generating Meetei Mayek unreliably -- heavy
+    # MAX_TOKENS truncation from repetition, and a high judge-rejection rate.
+    # Expect the same here; pilot with --limit and read the judge-rejection
+    # rate before assuming a prompt bug.
+    script_note: |
+      - Manipuri is written in TWO scripts: Meetei Mayek and Bengali. You MUST
+        use Meetei Mayek, the script of these characters: ꯀ ꯈ ꯒ ꯅ ꯃ ꯂ ꯁ ꯇ.
+      - Do NOT output Bengali script (ক খ গ ন ম ল স ত).
+
+  ks-IN:
+    name: Kashmiri
+    script: Perso-Arabic
+    direction: rtl
+    provider: sarvam
+    script_note: |
+      - Kashmiri is written in TWO scripts: Perso-Arabic and Devanagari. You
+        MUST use Perso-Arabic (ا ب ت ث ج). Do NOT output Devanagari.
+
+  brx-IN:
+    name: Bodo
+    script: Devanagari
+    provider: sarvam

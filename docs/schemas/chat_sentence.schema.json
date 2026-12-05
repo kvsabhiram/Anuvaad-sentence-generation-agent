@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Chat phrase pair (generation output)",
+  "description": "One accepted conversational phrase in a target language with its English meaning. One JSON object per line of sentence_generation/data/chat/<lang>/final/general_chat_sentences.jsonl and offensive_vocab_sentences.jsonl. The language is implied by the directory; it is not a field.",
+  "type": "object",
+  "required": ["seed_id", "item_id", "dataset", "source", "transliteration", "target", "overall_score", "generator_model", "judge_model"],
+  "additionalProperties": false,
+  "properties": {
+    "seed_id": {"type": "string", "description": "The seed phrase/word this item was expanded from, e.g. gc_1 or off_1."},
+    "item_id": {"type": "string", "description": "<seed_id>_<n>, unique within a language."},
+    "dataset": {"enum": ["general", "offensive"], "description": "offensive is a moderation/safety vocabulary: example usages of slang and abusive words, for filter training."},
+    "source": {"type": "string", "minLength": 1, "description": "The phrase in the target language's own script. (Named `source` because it is the text a model reads; `target` is its English meaning.)"},
+    "transliteration": {"type": "string", "description": "Roman-script rendering of `source`."},
+    "target": {"type": "string", "minLength": 1, "description": "English meaning."},
+    "overall_score": {"type": ["number", "null"], "minimum": 0, "maximum": 1, "description": "Mean of the judge's dimension scores. null on rows from the judge-less Sarvam path (ks-IN, brx-IN), which are accepted on structural validation and near-duplicate checks alone."},
+    "generator_model": {"type": "string"},
+    "judge_model": {"type": "string", "description": "'NONE (judging disabled)' on rows from the Sarvam path (ks-IN, brx-IN) that are accepted on structural validation alone."}
+  }
+}

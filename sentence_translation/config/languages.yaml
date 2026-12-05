@@ -1,0 +1,376 @@
+# Target-language registry.
+#
+# One profile per language. Everything that used to be hardcoded to Telugu --
+# the script's Unicode range, the language's name in prompts, its thresholds --
+# lives here, so adding a language is a config entry rather than a code change.
+#
+# Select one with `python3 main.py --language hi-IN`.
+#
+# -----------------------------------------------------------------------------
+# THRESHOLDS ARE STARTING POINTS, NOT SETTINGS
+# -----------------------------------------------------------------------------
+# Every value below is copied from Telugu, where it was MEASURED. Copied to a
+# new language it is a guess, and the two times this project guessed a threshold
+# it cost real money:
+#
+#   near_duplicate cosine 0.95 rejected 4,439 good sentences, because
+#   multilingual-e5-base scores every sibling sentence high on Telugu.
+#
+#   the judge's naturalness bar stranded 120 words of correct Indian English,
+#   because nothing had checked what the judge actually scores.
+#
+# So: run the 200-sentence pilot, read what the distributions actually are, and
+# set these from that. `tools/calibrate_language.py` prints the numbers to use.
+# `calibrated: false` means nobody has done that yet for this language.
+# -----------------------------------------------------------------------------
+
+defaults:
+  # Share of alphabetic characters that must be in the target script, measured
+  # with entities masked out.
+  min_target_letter_ratio: 0.50
+  # Cross-lingual embedding floor between the English source and the
+  # translation. 0.80 sits between "unrelated" (~0.74) and "correct" (~0.89)
+  # FOR TELUGU under multilingual-e5-base. Another language's spread will differ.
+  semantic_similarity_threshold: 0.80
+  # Near-duplicate: embedding cosine AND word overlap must both agree.
+  near_duplicate_similarity_threshold: 0.95
+  near_duplicate_token_overlap_threshold: 0.70
+  direction: ltr
+  calibrated: false
+
+languages:
+  te-IN:
+    name: Telugu
+    script: Telugu
+    # Unicode blocks that count as "this language's script". Used for the script
+    # ratio, the near-duplicate word overlap and the romanization check.
+    script_ranges: ["ఀ-౿"]
+    calibrated: true          # 200,165 sentences measured
+
+  hi-IN:
+    name: Hindi
+    script: Devanagari
+    script_ranges: ["ऀ-ॿ", "꣠-ꣿ"]
+
+    # REVERTED to the 0.80 default after the full run. The 200-sentence pilot
+    # said 0.85 would reject 0.5% of correct translations to catch 99.5% of
+    # unrelated ones, and that prediction was accurate -- it rejected 775.
+    # It was still the wrong trade, and config.yaml says so above this very
+    # value: the semantic floor is a GROSS-failure detector (wrong language,
+    # garbage), not a meaning check. Meaning is the judge's job. Raising it
+    # bought nothing measurable -- Hindi at 0.80 scores 98.66% against Tamil's
+    # 98.62% on the untouched default -- and cost 775 correct sentences.
+    semantic_similarity_threshold: 0.80
+    calibrated: true
+  bn-IN:
+    name: Bengali
+    script: Bengali
+    script_ranges: ["ঀ-৿"]
+
+  ta-IN:
+    name: Tamil
+    script: Tamil
+    script_ranges: ["஀-௿"]
+
+  mr-IN:
+    name: Marathi
+    script: Devanagari
+    script_ranges: ["ऀ-ॿ", "꣠-ꣿ"]
+
+  gu-IN:
+    name: Gujarati
+    script: Gujarati
+    script_ranges: ["઀-૿"]
+
+  kn-IN:
+    name: Kannada
+    script: Kannada
+    script_ranges: ["ಀ-೿"]
+
+  ml-IN:
+    name: Malayalam
+    script: Malayalam
+    script_ranges: ["ഀ-ൿ"]
+
+  ur-IN:
+    name: Urdu
+    script: Perso-Arabic
+    # Arabic, Arabic Supplement, Arabic Extended-A, and the presentation forms
+    # that Urdu text often carries.
+    script_ranges: ["؀-ۿ", "ݐ-ݿ", "ࢠ-ࣿ",
+                    "ﭐ-﷿", "ﹰ-﻿"]
+    # The only right-to-left language here. The translator prompt states the
+    # direction, and saying "left to right" to an Urdu model is wrong enough to
+    # be worth a field of its own.
+    direction: rtl
+
+  pa-IN:
+    name: Punjabi
+    script: Gurmukhi
+    script_ranges: ["਀-੿"]
+
+  od-IN:
+    name: Odia
+    script: Odia
+    script_ranges: ["଀-୿"]
+
+  as-IN:
+    name: Assamese
+    script: Bengali
+    # Assamese uses the Bengali-Assamese script, so the range is shared with
+    # Bengali. The script ratio therefore cannot tell the two apart -- it checks
+    # "is this the right script", and the judge checks "is this the right
+    # language". Do not add a language-identification rule here expecting one.
+    script_ranges: ["ঀ-৿"]
+
+  ne-IN:
+    name: Nepali
+    script: Devanagari
+    script_ranges: ["ऀ-ॿ", "꣠-ꣿ"]
+
+  # ---------------------------------------------------------------------------
+  # Not scheduled. Google publishes no support for any of these, and the scripts
+  # below are now CONFIRMED against IndicTrans2's codes, so the script question
+  # is settled -- what remains is whether the embedding model can read them.
+  #
+  # MEASURED 2026-10-30, intfloat/multilingual-e5-base tokenizer, one sentence
+  # each, against te-IN and ur-IN as controls. `ch/tok` is characters per token:
+  # the controls sit at 4.1-4.9, meaning whole morphemes map to single tokens.
+  # A low ratio with no UNK means the tokenizer knows the SCRIPT but not the
+  # WORDS, and spells the language out character by character -- the embeddings
+  # are then far weaker than the clean UNK count suggests.
+  #
+  #   sd-IN  Sindhi     ch/tok 4.00   UNK  0%   on par with the controls
+  #   mai-IN Maithili   ch/tok 2.26   UNK  0%   borderline
+  #   kok-IN Konkani    ch/tok 2.25   UNK  0%   borderline
+  #   ks-IN  Kashmiri   ch/tok 1.89   UNK  0%   weak
+  #   brx-IN Bodo       ch/tok 1.75   UNK  0%   weakest readable
+  #   mni-IN Manipuri   ch/tok 2.64   UNK 50%   CANNOT BE READ -- see below
+  #   te-IN  (control)  ch/tok 4.92   UNK  0%
+  #   ur-IN  (control)  ch/tok 4.10   UNK  0%
+  #
+  # Zero UNK is necessary, not sufficient: it proves the characters can be
+  # represented, not that the model understands the language. Still run
+  # tools/check_embedding_support.py on a real pilot before enabling one --
+  # that measures the cosine separation these thresholds actually depend on.
+  # ---------------------------------------------------------------------------
+  mai-IN:
+    name: Maithili
+    script: Devanagari
+    script_ranges: ["ऀ-ॿ", "꣠-ꣿ"]
+    # ENABLED on measurement, not inheritance. 200 entity-free FLORES pairs:
+    # mean cosine 0.901, 100% clear the 0.80 floor, 99.5% score above EVERY
+    # wrong pairing of the same sentence -- indistinguishable from the te-IN
+    # control (0.903 / 100% / 100%). Translator verified on 10 real corpus
+    # sentences via Sarvam: correct Devanagari, 10/10.
+    #
+    # The low chars/token (2.26) turned out not to matter: Maithili is
+    # Indo-Aryan in Devanagari, so its subwords are shared with Hindi, Marathi
+    # and Nepali, which the embedding model knows well. Fertility measures how
+    # EFFICIENTLY a language is read, not whether meaning survives.
+    #
+    # calibrated stays false: these thresholds are the te-IN defaults, confirmed
+    # adequate rather than derived from a full Maithili run.
+    enabled: true
+
+  brx-IN:
+    name: Bodo
+    script: Devanagari
+    script_ranges: ["ऀ-ॿ", "꣠-ꣿ"]
+    # DO NOT ENABLE. The translator works -- Sarvam returns correct Devanagari,
+    # 10/10 on real corpus sentences -- but the semantic gate is DEAD, worse
+    # than Manipuri's. Measured on 10 entity-free sentences, against Konkani on
+    # the IDENTICAL English so the only variable is the language:
+    #
+    #     language   mean cos   >= 0.80   beats every wrong pairing
+    #     Konkani       0.871      100%                       90%
+    #     Bodo          0.797       50%                       20%   <-- random is 10%
+    #
+    # Bodo's WRONG pairings average 0.818, higher than its correct ones at
+    # 0.797, and half of all correct translations fall below the floor. Being
+    # written in Devanagari does not help: Bodo is Tibeto-Burman, so its words
+    # share nothing with Hindi and there is no high-resource relative for the
+    # model to borrow from -- the same reason Manipuri fails. Bodo also has the
+    # lowest fertility of the six (1.75 ch/tok), which was the honest signal.
+    #
+    # ENABLED 2026-11-02, and NOT because any of the above was refuted. It
+    # still stands: Bodo's embedding gate is dead. What changed is that the gate
+    # is no longer applied to Bodo at all.
+    #
+    # The line above used to say enabling needs the judge to carry the gate
+    # alone. That route is closed -- config/config_sarvam.yaml now sets
+    # judge.enabled: false for both Sarvam languages, so there is no judge to
+    # carry anything. _accept_unjudged applies no floor either; it records the
+    # cosine and accepts. So the reason to keep Bodo off was that its ONE gate
+    # was dead, and the reason it can now go on is that it has no gates to be
+    # dead: Bodo ships on the deterministic rules alone -- Devanagari script
+    # ratio, longest Latin run, digit preservation, entities_preserved -- on the
+    # same terms as mni-IN, by the same deliberate decision.
+    #
+    # WHAT THAT MEANS FOR THE DELIVERABLE: nothing checks that a Bodo row means
+    # what its English meant. The translator is sound (Sarvam returns correct
+    # Devanagari, 10/10 on real corpus sentences) and the structure is checked,
+    # but 17 of 19 languages in this corpus carry two semantic gates and Bodo
+    # carries zero. Every exported row says so -- judge_model is
+    # "NONE (judging disabled)", overall_score is null -- and
+    # semantic_similarity is still recorded on all of them, so a floor can be
+    # applied later from the real distribution at tools/build_dataset.py time
+    # instead of from this 10-sentence sample.
+    enabled: true
+    # Measured dead (0.797 mean, 50% clear 0.80, beats a wrong pairing 20% of
+    # the time against a 10% baseline), so it is neutralised rather than left at
+    # the default pretending to work. It is unused while judging is off; this is
+    # what would apply if anyone turned judging back on, and 0.80 would reject
+    # half of all CORRECT Bodo while looking like a translation fault.
+    semantic_similarity_threshold: 0.70
+    # The duplicate check runs cosine FIRST as a candidate filter. Bodo's whole
+    # cosine range is compressed low -- correct pairs 0.797, WRONG pairs 0.818 --
+    # so at the 0.95 default no Bodo pair is ever nominated, token overlap never
+    # runs, and duplicate detection silently does nothing. Same fix as mni-IN.
+    near_duplicate_similarity_threshold: 0.85
+
+  kok-IN:
+    name: Konkani
+    script: Devanagari
+    # Devanagari confirmed (IndicTrans2 gom_Deva). Note the code difference:
+    # IndicTrans2 says `gom` (Goan Konkani, ISO 639-3) where this registry says
+    # `kok` (the macrolanguage). Same script, same language for our purposes.
+    script_ranges: ["ऀ-ॿ", "꣠-ꣿ"]
+    # ENABLED. Konkani is in NO public parallel corpus -- not FLORES-200, not
+    # the ungated IN22 mirror -- so its gate was measured on 10 entity-free
+    # sentences translated by Sarvam and verified by hand: mean cosine 0.871,
+    # min 0.836, 100% clear the 0.80 floor, 90% beat every wrong pairing. Close
+    # to Kashmiri (0.869 / 100% / 99%). Translator verified 10/10, correct
+    # Devanagari, zero rule or entity failures.
+    #
+    # NOTE: an earlier draft of this file was going to raise this floor to 0.84
+    # on the strength of four hand-written sentences. The real measurement says
+    # don't -- min is 0.836, so a 0.84 floor would reject correct translations.
+    # n=10 and short, so this is the thinnest evidence of the four enabled here.
+    enabled: true
+
+  ks-IN:
+    name: Kashmiri
+    script: Perso-Arabic
+    # Perso-Arabic confirmed (IndicTrans2 kas_Arab).
+    script_ranges: ["؀-ۿ", "ݐ-ݿ", "ࢠ-ࣿ",
+                    "ﭐ-﷿", "ﹰ-﻿"]
+    direction: rtl
+    script_note: |
+      - Kashmiri is written in TWO scripts: Perso-Arabic and Devanagari. You
+        MUST use Perso-Arabic (ا ب ت ث ج). Do NOT output Devanagari.
+    # ENABLED. 200 entity-free FLORES pairs: mean 0.869, min 0.798, 99% beat
+    # every wrong pairing. Translator verified on 10 real corpus sentences:
+    # correct Perso-Arabic, 10/10. Kashmiri is written in BOTH Perso-Arabic and
+    # Devanagari (FLORES ships kas_Arab and kas_Deva), which is the same trap
+    # that broke Sindhi on this provider -- so the script was checked, not
+    # assumed, and Sarvam returns Perso-Arabic.
+    #
+    # Min 0.798 sits a hair under the 0.80 floor, so expect ~0.5% of correct
+    # translations in needs_review on the floor alone.
+    #
+    # NO TIER-2 PATH EXISTS. Gemini does not support Kashmiri and neither does
+    # Google Cloud Translation; Sarvam is the only provider that reaches it, and
+    # sarvam-translate:v1 cannot escalate to itself. A sentence that fails
+    # tier 1 has nowhere to go.
+    enabled: true
+
+  sd-IN:
+    name: Sindhi
+    script: Perso-Arabic
+    # Perso-Arabic confirmed (IndicTrans2 snd_Arab). The strongest candidate of
+    # the six: 4.00 ch/tok with no UNK, on par with the finished languages.
+    script_ranges: ["؀-ۿ", "ݐ-ݿ", "ࢠ-ࣿ",
+                    "ﭐ-﷿", "ﹰ-﻿"]
+    direction: rtl
+    script_note: |
+      - Sindhi is written in TWO scripts: Perso-Arabic and Devanagari. You MUST
+        use Perso-Arabic (ا ب ٻ ڀ ت). Do NOT output Devanagari.
+    # ENABLED, and the only one of the six that runs on GEMINI. 200 entity-free
+    # FLORES pairs: mean 0.891, min 0.820, 99% beat every wrong pairing.
+    #
+    # MUST NOT be routed through Sarvam. Measured: sarvam-translate:v1 returned
+    # Sindhi in DEVANAGARI for 7 of 8 sentences and Perso-Arabic for 1, and the
+    # model exposes neither output_script nor transliteration, so the script is
+    # not controllable from the request. aksharamukha has no Sindhi target
+    # either, so there is no post-hoc conversion. Gemini documents `sd`, keeps
+    # prompt-based entity preservation, and retains tier-2 escalation -- it is
+    # also the cheapest of the three routes at Rs 37,831.
+    enabled: true
+
+  mni-IN:
+    name: Manipuri
+    script: Meetei Mayek
+    # Meetei Mayek confirmed as the target script (IndicTrans2 mni_Mtei), so the
+    # Bengali range that used to sit here is GONE. Keeping it would have let a
+    # run that returned Bengali-script Manipuri pass the script gate while being
+    # in the wrong script -- the gate cannot tell "right script" from "a script
+    # I was told to accept".
+    script_ranges: ["ꯀ-꯿", "ꫠ-꫿"]
+    # Manipuri is written in BOTH Meetei Mayek and Bengali, and Bengali is the
+    # commoner of the two online -- so a prompt that forbids only romanization
+    # leaves the model free to choose Bengali, which is exactly what
+    # gemini-3.5-flash-lite did on 2026-10-31: 25 of 25 came back in Bengali at
+    # script ratio 0.00, both tiers. The SCRIPT section of
+    # prompts/translator.txt was written for languages whose only failure mode
+    # is Latin output, and says nothing about a rival Indic script.
+    script_note: |
+      - Manipuri is written in TWO scripts: Meetei Mayek and Bengali. You MUST
+        use Meetei Mayek, the script of these characters: ꯀ ꯈ ꯒ ꯅ ꯃ ꯂ ꯁ ꯇ.
+      - Do NOT output Bengali script (ক খ গ ন ম ল স ত). Bengali-script Manipuri
+        is a different deliverable and will be rejected by the script gate.
+      - Every Manipuri word must be in Meetei Mayek, including proper nouns and
+        loanwords.
+    # DO NOT ENABLE. 50% of Meetei Mayek tokens are UNK to
+    # multilingual-e5-base (measured, see above), so the semantic floor and the
+    # near-duplicate check would score noise while the run still produced 200k
+    # confident-looking rows. Enabling this needs a different embedding model,
+    # not a threshold change.
+    #
+    # Measured end to end on 200 authentic FLORES sentences (mni_Beng
+    # transliterated to Meetei Mayek -- same sentences, same language, ONLY the
+    # script differs, so the gap below is caused by script alone):
+    #
+    #     script         mean cos   >= 0.80   beats every wrong pairing
+    #     Bengali           0.845       94%                      92.5%
+    #     Meetei Mayek      0.783       25%                      59.0%
+    #     te-IN control     0.903      100%                     100.0%
+    #
+    # 59% is a coin flip: the floor cannot be tuned into working, because there
+    # is no signal to threshold. And 25% means three quarters of CORRECT
+    # translations would be rejected -- ~150k of 200,165 sent to needs_review.
+    # Read 0.783 against the calibration table under
+    # semantic_similarity_threshold in config.yaml: a correct Meetei Mayek
+    # translation scores in the band that table reserves for a COMPLETELY
+    # UNRELATED sentence (0.73-0.74), below even "negation flipped" (0.85).
+    #
+    # ENABLED on 2026-10-31, on a deliberate decision, because the condition
+    # above was met: tools/pilot_judge.py showed gemini-3.7-flash CAN read
+    # Meetei Mayek unaided -- 20 correct translations averaged 0.845
+    # meaning_preservation while 20 whose translations belonged to a DIFFERENT
+    # sentence all scored exactly 0.00. Gap +0.845, every swap caught.
+    #
+    # SO MANIPURI SHIPS ON ONE SIGNAL. Every other language in this file has
+    # two: the judge's opinion, plus a cosine floor the judge cannot talk its
+    # way past. Here the second signal does not exist, because the embedding
+    # model cannot read the script. What still guards the output is
+    # min_target_letter_ratio (script), entities_preserved (fact, no model
+    # involved) and the judge. Three checks, not four.
+    semantic_similarity_threshold: 0.70
+    # 0.70 is NOT a semantic gate and must not be read as one. Measured, correct
+    # Meetei Mayek bottoms out at 0.733 while unrelated text reaches 0.777: the
+    # distributions OVERLAP, so no threshold separates good from bad. Leaving
+    # this at the 0.80 default would reject three quarters of correct work;
+    # setting it to 0 would give up the one thing the cosine can still do.
+    # At 0.70 it catches wrong-language, empty and garbage output and nothing
+    # finer. Raising it is not an improvement, it is false confidence.
+    near_duplicate_similarity_threshold: 0.85
+    # Also lowered, and for a reason easy to miss: near-duplicate detection is
+    # cosine-AND-overlap, and the cosine runs FIRST as the candidate filter.
+    # Manipuri's cosines are compressed into roughly 0.73-0.88, so at the 0.95
+    # default no pair is ever nominated, token overlap never runs, and duplicate
+    # detection silently does nothing at all. 0.85 makes the cosine a loose
+    # pre-filter and leaves near_duplicate_token_overlap_threshold (0.70) as the
+    # actual test. UNCALIBRATED -- no Manipuri duplicate pairs have been
+    # measured, so check the rejected/ output on the first run.
+    enabled: true

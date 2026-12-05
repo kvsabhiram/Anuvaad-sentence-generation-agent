@@ -1,0 +1,21 @@
+# Everything the offline test suite and CI need. Deliberately light: no torch,
+# no sentence-transformers (the embedding model is imported lazily, so the
+# pipeline and its tests load without it).
+#
+# To actually RUN a pipeline, install that project's own requirements.txt:
+#   sentence_generation/requirements.txt
+#   sentence_translation/requirements.txt
+
+# test + lint
+pytest>=8.0
+jsonschema>=4.20
+ruff>=0.6
+
+# runtime imports the code needs at import time
+google-genai>=2.19.0
+PyYAML>=6.0
+python-dotenv>=1.0.0
+pandas>=2.2.0
+openpyxl>=3.1.0
+numpy>=1.26.0
+requests>=2.31.0

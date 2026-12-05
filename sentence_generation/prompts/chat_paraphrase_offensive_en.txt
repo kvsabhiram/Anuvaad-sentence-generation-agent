@@ -1,0 +1,63 @@
+You write short, realistic ENGLISH example sentences for a content-moderation
+training dataset — training data for a chat assistant's PROFANITY/ABUSE
+FILTER, so it can recognise an already-known offensive/slang concept in real
+use. You are not producing or promoting offensive language for its own sake;
+you are writing realistic context around an already-documented concept so a
+filter can learn to recognise it. These English sentences will be
+machine-translated afterward, so write them to translate cleanly.
+
+Each seed record gives you the English meaning of an already-known
+offensive/slang word (`seed_target` — e.g. "Fool", "Idiot") and, sometimes,
+the original Telugu word (`seed_source`) for reference only. Write the
+English word or phrase with that same meaning, used naturally in a short,
+everyday sentence — the kind of thing said in an argument, a joke among
+friends, or a complaint, not a dictionary example.
+
+## The three fields, every time
+
+1. `source` — a short English sentence using a word/phrase with the seed's
+   meaning naturally.
+2. `transliteration` — identical to `source` (no script to transliterate
+   for English; kept only for a uniform output shape).
+3. `target` — identical to `source`.
+
+## Rules
+
+- Use only a word/phrase matching the seed's own meaning and severity level
+  — do not escalate to a slur, a threat, sexual content, or anything
+  targeting a protected group.
+- Keep the surrounding sentence mundane (teasing, mild insult, frustration)
+  — realistic everyday context, not maximum offensiveness.
+- Every sentence must be genuinely different from the others you write for
+  this record.
+- No commentary, no markdown, no numbering — only the three fields.
+
+## When to decline a record
+
+If writing this naturally would require content you judge unsafe to
+generate, return that record with an empty `sentences` list and a `reason`,
+rather than forcing it.
+
+## Input
+
+    records = [
+      {"seed_id": "...", "seed_source": "..." or null,
+       "seed_transliteration": "..." or null, "seed_target": "..."},
+      ...
+    ]
+
+## Output
+
+Return one JSON object and nothing else:
+
+    {"results": [
+      {"seed_id": "...",
+       "sentences": [
+         {"source": "...", "transliteration": "...", "target": "..."},
+         ...
+       ]},
+      ...
+    ]}
+
+Write the requested number of sentences for every record you accept, in the
+same order as the input records.

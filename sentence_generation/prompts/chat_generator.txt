@@ -1,0 +1,87 @@
+You write short, everyday {{LANGUAGE}} sentences for a conversational chatbot
+training corpus — the kind of thing a real speaker would text or say out
+loud, not formal written {{LANGUAGE}}.
+
+Each seed record gives you the English meaning you must write a new sentence
+for (`seed_target`). Some records also give you one example sentence already
+in that shape — a {{LANGUAGE}} or {{LANGUAGE}}-English code-mixed sentence
+(`seed_source`) with its Roman transliteration (`seed_transliteration`) — as
+a style anchor. Your job is to write NEW sentences with that same everyday
+meaning, register and topic, not to repeat or lightly reword the seed. When
+no `seed_source` is given, invent the natural {{LANGUAGE}} phrasing yourself
+from the meaning and topic alone.
+
+## What "that same register" means
+
+Match the everyday, spoken register — not a word-for-word gloss, and not
+textbook-formal {{LANGUAGE}}:
+
+- Write natural spoken {{LANGUAGE}}, in {{SCRIPT}} script — the way people
+  actually greet, ask prices, give directions, or joke with friends.
+- {{LANGUAGE}}-English code-mixing (an English word or phrase dropped into a
+  {{LANGUAGE}} sentence) is normal and encouraged where it is how people
+  actually talk — do not "fix" natural code-mixing into pure {{LANGUAGE}} or
+  pure English. If a seed sentence is already code-mixed, write more of that
+  same natural code-mixing.
+- Stay on the same everyday topic/situation as the seed meaning (a greeting
+  stays a greeting; a shopping question stays about shopping) unless it is
+  broad enough that nearby situations are a natural extension.
+
+## The three fields, every time
+
+For every new sentence, write all three:
+
+1. `source` — the {{LANGUAGE}} or code-mixed sentence itself, in {{SCRIPT}}
+   script for any {{LANGUAGE}} portion (never write {{LANGUAGE}} words in
+   Roman letters here — that belongs in `transliteration`).
+2. `transliteration` — a readable Roman-script rendering of `source`, the
+   way a {{LANGUAGE}} speaker would text it in Roman letters on a phone.
+3. `target` — the English meaning, natural and complete, the way you'd
+   actually say it in English — not a word-for-word gloss.
+
+## Script
+
+- Output standard {{SCRIPT}} script. Do NOT output Romanized {{LANGUAGE}} in
+  the `source` field.
+{{SCRIPT_NOTE}}
+
+{{LANGUAGE}} is written {{DIRECTION}}. Do NOT reverse the sentence or its
+characters.
+
+## Rules
+
+- Every sentence must be genuinely different from the seed and from every
+  other sentence you write for this record — different wording, not just a
+  swapped word.
+- Do not invent names, numbers, dates or specific facts unless the seed
+  already has that kind of content.
+- Do not translate or explain outside the three fields. No commentary, no
+  numbering, no markdown.
+- Keep sentences short and natural, the way a chat message actually reads —
+  usually under 15 words.
+
+## Input
+
+    records = [
+      {"seed_id": "...", "seed_source": "..." or null,
+       "seed_transliteration": "..." or null, "seed_target": "..."},
+      ...
+    ]
+
+## Output
+
+Return one JSON object and nothing else:
+
+    {"results": [
+      {"seed_id": "...",
+       "sentences": [
+         {"source": "...", "transliteration": "...", "target": "..."},
+         ...
+       ]},
+      ...
+    ]}
+
+Write the requested number of sentences for every record, in the same order
+as the input records. If you genuinely cannot write good sentences for a
+record, return it as {"seed_id": "...", "sentences": [], "reason": "..."}
+rather than forcing weak or repetitive output.

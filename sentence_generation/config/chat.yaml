@@ -1,0 +1,202 @@
+# Chat track -- expands two small seed CSVs (input/general_chat_dataset.csv and
+# input/offensive_vocab.csv) into a larger conversational dataset, across all 19
+# languages in the main corpus. See docs/data-contracts.md for the seed format.
+#
+# Self-contained, like config/entities.yaml: its own vertex:/execution:/retry:
+# blocks, not shared with config.yaml or config/entities.yaml.
+#
+# =============================================================================
+# WHAT THIS BUILDS
+# =============================================================================
+# Two independent datasets, same method, kept apart because one is sensitive:
+#
+#   general    input/general_chat_dataset.csv (the full run used 900 seed phrases).
+#              10 new conversational phrases per seed, each with
+#              transliteration + English meaning, in the TARGET LANGUAGE's
+#              own natural register -- not a translation of the Telugu seed.
+#              There is no category/domain column to generate from; the
+#              seed's English meaning is the style anchor.
+#
+#   offensive  input/offensive_vocab.csv (the full run used 100 seed slang/
+#              offensive words). 10 new EXAMPLE-USAGE sentences per seed word, for a
+#              moderation/safety vocabulary -- framed explicitly in its own
+#              prompt as building a profanity filter's training data, not
+#              generating offensive content for its own sake.
+#
+# Each dataset has its own generator+judge model pair, deliberately not the
+# same model within a pair (checked by chat/agent.py::check_config -- a model
+# must never judge its own sentences, same rule as the rest of this project).
+#
+# 17 of the 19 languages generate on Gemini directly, judged by Gemini. The
+# other 2 -- ks-IN (Kashmiri) and brx-IN (Bodo), which Gemini cannot reach at
+# all -- generate via a different path, with NO judge call: Gemini writes
+# English paraphrases of the seed meaning (sarvam-translate:v1 cannot
+# creatively generate, only translate), Sarvam translates each into the
+# target language, and every candidate that survives structural validation +
+# dedup is accepted on that alone (judge_model reads
+# "NONE (judging disabled)" on these rows). See config/chat_languages.yaml
+# for the per-language `provider` and chat/agent.py / chat/run.py for how the
+# two paths differ.
+# =============================================================================
+
+# Overridden by --language. Profiles (name, script, provider) live in
+# config/chat_languages.yaml.
+language: te-IN
+
+vertex:
+  project: "${GOOGLE_CLOUD_PROJECT}"
+  # MUST be `global`. Gemini 3.x models 404 in single regions like us-central1.
+  location: global
+
+execution:
+  # LOWERED from the single-language default of 16. This config is meant to
+  # be launched once per language, up to 17 Gemini-using processes at once --
+  # at 16 each that is up to 272 simultaneous requests against ONE Vertex
+  # project, which no single-language run in this codebase has ever had to
+  # face. 4 is a starting guess, not a measurement: watch logs/chat.<lang>.log
+  # for 429 rates after launching a few languages and raise it if there is
+  # headroom, same "measure, don't guess" discipline as the rest of this repo.
+  max_workers: 4
+  chunk_retry_passes: 3
+  retry_pass_pause_seconds: 60
+  extra_rounds: 2
+  save_every_chunks: 25
+  # google-genai sets no request timeout by default, so a hung connection
+  # would block a worker thread silently forever.
+  request_timeout_seconds: 300
+
+chat:
+  # 10 accepted sentences per seed, backfilling for up to 3 rounds if the
+  # judge rejects enough of a round's candidates to fall short.
+  target_per_seed: 10
+  max_rounds: 3
+  # Requested per round, with headroom over target_per_seed so a normal judge
+  # rejection rate still clears the quota in round 1 (same ratio idea as the
+  # word pipeline's sentences_requested_per_word vs min_passing_sentences_per_word).
+  sentences_requested_per_seed: 12
+  near_duplicate_similarity_threshold: 0.92
+
+  embedding:
+    provider: local
+    # English-only, same as the word pipeline -- dedup runs on each candidate's
+    # `target` (English) field, not on the Telugu/code-mixed `source`.
+    model: sentence-transformers/all-MiniLM-L6-v2
+
+  general:
+    generator:
+      provider: gemini-vertex
+      model: gemini-3.5-flash-lite
+      temperature: null
+      # RAISED from 8192, and chunk_size LOWERED from 25, after a real full-
+      # scale run on 2026-12-01: at chunk_size 25, a request asks for up to
+      # 25 seeds x sentences_requested_per_seed(12) = 300 sentences in ONE
+      # response, which 8192 tokens cannot hold -- every chunk hit
+      # MAX_TOKENS deterministically (confirmed: 39-216 truncations per
+      # language, zero successful chunks, across every one of 17 languages
+      # run concurrently). It never showed up in a --limit 10 pilot because
+      # those chunks only ever held 5 seeds. 10 x 12 = 120 sentences at
+      # 16384 tokens matches this project's own proven-safe ratio (the word
+      # pipeline's generator: 25 words x 5 sentences = 125, at 16384).
+      max_output_tokens: 16384
+      chunk_size: 10
+    judge:
+      provider: gemini-vertex
+      # Deliberately NOT the generator model.
+      model: gemini-3.7-flash
+      temperature: null
+      # Raised from 16384 as the same safety margin, untested at this
+      # chunk_size x candidates-per-seed density -- see the generator's note.
+      max_output_tokens: 32768
+      thinking_level: LOW
+      chunk_size: 20
+
+  offensive:
+    generator:
+      provider: gemini-vertex
+      model: gemini-3.5-flash-lite
+      temperature: null
+      # Raised from 8192 as a safety margin -- see `general.generator`'s
+      # note. This dataset's chunk_size was already 10 and never actually
+      # showed the truncation (the stuck languages never got past `general`
+      # to reach it), but the same arithmetic risk applies.
+      max_output_tokens: 16384
+      # Smaller than `general`'s: offensive-vocab generation is the likelier
+      # one to trip a safety refusal, and a smaller chunk limits how much a
+      # single refusal costs.
+      chunk_size: 10
+    judge:
+      provider: gemini-vertex
+      model: gemini-3.7-flash
+      temperature: null
+      max_output_tokens: 32768
+      thinking_level: LOW
+      chunk_size: 10
+
+# Recomputed locally in chat/run.py::compute_decision from the judge's
+# per-dimension scores. The judge's own `decision` field is audit-only and
+# never trusted. NOT YET MEASURED -- pilot with --limit before a full run and
+# check what each dimension is actually scoring, same discipline as
+# config/entities.yaml.
+chat_judge_thresholds:
+  general:
+    source_naturalness: 0.80
+    meaning_accuracy: 0.85
+    transliteration_accuracy: 0.80
+    style_fit: 0.75
+    training_usefulness: 0.80
+  offensive:
+    source_naturalness: 0.75
+    meaning_accuracy: 0.85
+    transliteration_accuracy: 0.75
+    target_word_usage: 0.90
+    training_usefulness: 0.80
+
+# Sarvam, used only by ks-IN and brx-IN (see config/chat_languages.yaml's
+# `provider` field) -- Gemini has no path to either. Ignored for every other
+# language. The API key is read from SARVAM_API_KEY and must NOT be written
+# here -- this file is tracked by git.
+#
+#     export SARVAM_API_KEY='sk_...'
+#
+# No batching, no adaptive backoff like sentence_translation's Sarvam path
+# has: at chat's scale (hundreds to a few thousand calls per language, not
+# 200k) one sentence per request is simple and fast enough, and simple code
+# was the explicit trade-off here.
+sarvam:
+  requests_per_minute: 20
+  timeout_seconds: 30
+
+retry:
+  # Vertex answers sustained load with 429, which clears on its own.
+  # Permanent failures (bad credentials, unknown model, 4xx) are not retried
+  # -- see pipeline/retry.py.
+  max_api_attempts: 6
+  base_backoff_seconds: 2.0
+  max_backoff_seconds: 60.0
+
+paths:
+  # Relative to sentence_generation/, which is where main_chat.py is run from.
+  # input/ is git-ignored: real seeds never go in the repo. Tiny hand-written
+  # samples of both files live in examples/generation/.
+  # {lang} is replaced with the target language code at run time, so two
+  # languages never share a state file or export directory.
+  general_chat_csv: input/general_chat_dataset.csv
+  offensive_vocab_csv: input/offensive_vocab.csv
+  prompts_dir: prompts
+  data_raw: data/chat/{lang}/raw
+  data_processed: data/chat/{lang}/processed
+  data_rejected: data/chat/{lang}/rejected
+  data_final: data/chat/{lang}/final
+  logs_dir: logs
+  state_file: data/chat/{lang}/state.json
+  # Optional. After each language's run completes, its exported .jsonl files
+  # (data_final above) are uploaded to this bucket via `gsutil` -- see
+  # chat/run.py::upload_to_gcs. Leave it "" to skip uploading (the default).
+  # To use it, set e.g. gs://<your-bucket>/chat and make sure
+  # `gcloud auth login` (gsutil's own auth, separate from the
+  # `application-default login` the Vertex calls use) can write to it.
+  gcs_bucket: ""
+
+logging:
+  level: INFO
+  file: chat.{lang}.log

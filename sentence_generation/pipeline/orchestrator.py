@@ -1,26 +1,26 @@
 """Drives the end-to-end pipeline: read input words -> generate -> validate ->
-dedup -> judge -> accumulate accepted sentences -> backfill retries -> export.
+dedup -> judge -> accumulate accepted sentences -> backfill rounds -> export.
 
 Designed to be safely interruptible and resumable at 15k+ word scale: state is
-checkpointed to disk after every phase (pipeline/state.py), and only words
-still short of their passing-sentence quota are re-processed on a re-run.
+checkpointed to disk (pipeline/state.py), and only words still short of their
+passing-sentence quota are re-processed on a re-run.
 
-Both generation and judging are provider-switchable (agents/generator.py and
-agents/judge.py each dispatch on config.yaml's llm.<agent>.provider) and each
-run as a pool of up to <agent>_max_concurrent_jobs batch jobs at a time,
-refilled from a queue as jobs finish -- sized so the pool's *combined*
-reserved tokens stay under whichever provider's org-wide quota applies
-(OpenAI enforces one; Gemini hasn't hit one yet but the same safety margin is
-kept regardless of provider, since either agent may run on either provider).
-Both providers' credit balances have run dry at different points during this
-project, which is exactly the scenario this design exists to survive.
+Every model call goes to Gemini on Vertex AI -- see config/config.yaml for which
+model fills which role. Vertex batch prediction accepts only GCS or BigQuery
+input, not inline requests, so calls are synchronous and throughput comes from
+a thread pool instead.
+
+A ROUND is spent on a word only once the pipeline gets a real answer about it:
+the generator responded for it, and whatever survived validation was judged. A
+failed API call (quota, network) does not spend a round. Under concurrency
+those failures are routine, and counting them would mark perfectly usable words
+`exhausted` for reasons that have nothing to do with the words.
 """
 
 from __future__ import annotations
 
 import logging
 import os
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -32,12 +32,17 @@ import agents.judge as judge
 import embedding.model as embedding_model_mod
 import embedding.similarity as similarity
 import pipeline.batching as batching
+import pipeline.retry as retry
 import pipeline.validation as validation
 import storage.excel as excel_storage
 import storage.jsonl as jsonl_storage
 from pipeline.state import PipelineState
 
 logger = logging.getLogger("pipeline.orchestrator")
+
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+_CODE_BUG_ERRORS = (KeyError, TypeError, AttributeError, NameError, IndexError)
 
 
 def load_config(config_path: str) -> dict:
@@ -60,6 +65,16 @@ def setup_logging(config: dict) -> None:
         handlers=handlers,
         force=True,
     )
+
+
+def _paths(config: dict) -> dict:
+    return {
+        "raw": os.path.join(config["paths"]["data_raw"], "generated.jsonl"),
+        "processed": os.path.join(config["paths"]["data_processed"], "judged.jsonl"),
+        "rejected": os.path.join(config["paths"]["data_rejected"], "rejected.jsonl"),
+        "data_final": config["paths"]["data_final"],
+        "logs_dir": config["paths"]["logs_dir"],
+    }
 
 
 def _renumber_sentence_ids(row_id: int, sentences: list[dict], state: PipelineState) -> None:
@@ -162,262 +177,209 @@ def _process_generation_results(
 
 
 def _apply_judge_results(
-    chunks: list[list[dict]],
-    results_by_custom_id: dict[str, list[dict]],
+    chunk: list[dict],
+    judge_results: list[dict],
     state: PipelineState,
     paths: dict,
-    thresholds: dict,
-    min_passing: int,
-    max_rounds: int,
+    config: dict,
 ) -> None:
-    """Applies judge results and immediately finalizes the status of every
-    word touched, chunk by chunk, rather than waiting for an entire round/
-    queue to finish -- so a word with enough accepted sentences shows as
-    "complete" as soon as ITS chunk is judged, not only once every other
-    chunk in the batch has also finished (which could be many hours later)."""
-    for i, chunk in enumerate(chunks):
-        judge_results = results_by_custom_id.get(f"chunk-{i}")
-        row_ids_in_chunk = [item["row_id"] for item in chunk]
-        if judge_results is None:
-            logger.error("no judge result for chunk %d (%d word(s)); leaving pending for another round", i, len(chunk))
-            continue
-        jsonl_storage.append_jsonl(paths["processed"], judge_results)
+    """Records the judge's verdicts for one chunk, recomputing each PASS/FAIL
+    locally from the per-dimension scores."""
+    thresholds = config["judge_thresholds"]
+    generator_model = config["llm"]["generator"]["model"]
+    judge_model = config["llm"]["judge"]["model"]
+    jsonl_storage.append_jsonl(paths["processed"], judge_results)
 
-        payload_by_row_id = {item["row_id"]: item for item in chunk}
-        for jr in judge_results:
-            row_id = jr.get("row_id")
-            payload = payload_by_row_id.get(row_id)
-            if payload is None:
+    payload_by_row_id = {item["row_id"]: item for item in chunk}
+    for jr in judge_results:
+        row_id = jr.get("row_id")
+        payload = payload_by_row_id.get(row_id)
+        if payload is None:
+            continue
+        sentences_by_id = {s["sentence_id"]: s for s in payload["sentences"]}
+        accepted_this_round = []
+        results = jr.get("results")
+        for res in results if isinstance(results, list) else []:
+            if not isinstance(res, dict):
                 continue
-            sentences_by_id = {s["sentence_id"]: s for s in payload["sentences"]}
-            accepted_this_round = []
-            for res in jr.get("results", []):
-                sid = res.get("sentence_id")
-                cand = sentences_by_id.get(sid)
-                if cand is None:
+            sid = res.get("sentence_id")
+            cand = sentences_by_id.get(sid)
+            if cand is None:
+                continue
+            decision, overall_score, reason = validation.compute_decision(res, thresholds)
+            if decision == "PASS":
+                accepted_this_round.append({
+                    "row_id": row_id,
+                    "sentence_id": sid,
+                    "domain": payload["domain"],
+                    "category": payload["category"],
+                    "word": payload["word"],
+                    "sentence": cand["sentence"],
+                    "context": cand.get("context", ""),
+                    "overall_score": round(overall_score, 4),
+                    # Stamped per sentence because the corpus mixes models: earlier
+                    # sentences came from other providers and carry no stamp at all.
+                    "generator_model": generator_model,
+                    "judge_model": judge_model,
+                })
+            else:
+                jsonl_storage.append_jsonl(paths["rejected"], [{
+                    "row_id": row_id,
+                    "sentence_id": sid,
+                    "sentence": cand["sentence"],
+                    "stage": "judge",
+                    "reason": reason,
+                }])
+        if accepted_this_round:
+            state.add_accepted(row_id, accepted_this_round)
+
+
+def _map_chunks(chunks: list, call, config: dict, stage: str):
+    """Run `call(chunk)` over every chunk on a thread pool, yielding
+    (chunk, result) back on the calling thread as each one finishes -- so every
+    state mutation and every embedding call stays single-threaded and needs no
+    lock.
+
+    A chunk whose call still raises after call_with_backoff's own retries is held
+    back and re-run in a later pass rather than recorded as a failure: a quota
+    429 or a dropped connection says nothing about the words. A chunk still
+    failing after the last pass is yielded as (chunk, None), and its words are
+    left untouched for the next round or run.
+
+    A permanent error -- bad credentials, missing permission, unknown model -- or
+    a bug in pipeline code stops the run at once, because every remaining chunk
+    would fail identically.
+    """
+    exec_cfg = config["execution"]
+    max_workers = exec_cfg["max_workers"]
+    passes = exec_cfg["chunk_retry_passes"]
+    pause = exec_cfg["retry_pass_pause_seconds"]
+
+    pending = list(chunks)
+    for pass_no in range(1, passes + 1):
+        failed: list = []
+        pool = ThreadPoolExecutor(max_workers=max_workers)
+        try:
+            futures = {pool.submit(call, chunk): chunk for chunk in pending}
+            for future in as_completed(futures):
+                chunk = futures[future]
+                try:
+                    result = future.result()
+                except Exception as exc:  # noqa: BLE001 - classified below
+                    if retry.is_permanent(exc):
+                        raise RuntimeError(f"{stage}: permanent failure, stopping the run: {exc}") from exc
+                    if isinstance(exc, _CODE_BUG_ERRORS):
+                        # A bug in our own code is deterministic. Treating it as a
+                        # transient outage would quietly burn every retry pass on
+                        # every chunk and end the run looking like a network problem.
+                        raise RuntimeError(
+                            f"{stage}: {type(exc).__name__} in pipeline code, stopping the run: {exc}"
+                        ) from exc
+                    failed.append(chunk)
+                    logger.warning("%s: chunk of %d failed (pass %d/%d): %s",
+                                   stage, len(chunk), pass_no, passes, exc)
                     continue
-                decision, overall_score, reason = validation.compute_decision(res, thresholds)
-                if decision == "PASS":
-                    accepted_this_round.append({
-                        "row_id": row_id,
-                        "sentence_id": sid,
-                        "domain": payload["domain"],
-                        "category": payload["category"],
-                        "word": payload["word"],
-                        "sentence": cand["sentence"],
-                        "context": cand.get("context", ""),
-                        "overall_score": round(overall_score, 4),
-                    })
-                else:
-                    jsonl_storage.append_jsonl(paths["rejected"], [{
-                        "row_id": row_id,
-                        "sentence_id": sid,
-                        "sentence": cand["sentence"],
-                        "stage": "judge",
-                        "reason": reason,
-                    }])
-            if accepted_this_round:
-                state.add_accepted(row_id, accepted_this_round)
-        for row_id in row_ids_in_chunk:
-            state.finalize_status(row_id, min_passing, max_rounds)
+                yield chunk, result
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+
+        if not failed:
+            return
+        pending = failed
+        if pass_no < passes:
+            logger.warning("%s: retrying %d failed chunk(s) in %ds", stage, len(pending), pause)
+            time.sleep(pause)
+
+    logger.error(
+        "%s: %d chunk(s) / %d word(s) still failing after %d pass(es); left untouched",
+        stage, len(pending), sum(len(c) for c in pending), passes,
+    )
+    for chunk in pending:
+        yield chunk, None
+
+
+def _judge_chunks(
+    judge_chunks: list[list[dict]],
+    config: dict,
+    prompts_dir: str,
+    state: PipelineState,
+    paths: dict,
+    stage: str,
+    on_judged,
+) -> None:
+    """Judge chunks concurrently, applying each result as it arrives and calling
+    `on_judged(chunk)` for every chunk that got a real verdict."""
+    save_every = config["execution"]["save_every_chunks"]
+
+    def call(chunk: list[dict]) -> list[dict]:
+        return judge.judge_chunk(chunk, config, prompts_dir)
+
+    done = 0
+    for chunk, judge_results in _map_chunks(judge_chunks, call, config, stage):
+        if judge_results is None:
+            continue
+        _apply_judge_results(chunk, judge_results, state, paths, config)
+        on_judged(chunk)
+        done += 1
+        if done % save_every == 0:
+            state.save()
+            logger.info("%s: %d/%d chunk(s) done -- %s", stage, done, len(judge_chunks), state.summary())
     state.save()
 
 
-def _drain_judge_queue(
+def _run_round(
+    pending: list[dict],
     config: dict,
     prompts_dir: str,
     state: PipelineState,
     paths: dict,
-    thresholds: dict,
-    min_passing: int,
-    max_rounds: int,
-    max_concurrent: int = 1,
-    poll_interval_seconds: int = 30,
-) -> None:
-    """Runs a pool of up to `max_concurrent` judge batch jobs at once,
-    refilling from state's judge_queue as jobs finish, until the queue is
-    empty and nothing is left in flight.
+) -> set[int]:
+    """Generate and judge one round for `pending` words. Returns the row_ids that
+    got a real answer this round and so used up a round (see module docstring)."""
+    embedding_model = config["llm"]["embedding"]["model"]
+    similarity_threshold = config["pipeline"]["near_duplicate_similarity_threshold"]
+    min_passing = config["pipeline"]["min_passing_sentences_per_word"]
+    max_rounds = config["pipeline"]["max_generation_rounds"]
+    save_every = config["execution"]["save_every_chunks"]
 
-    Concurrency (rather than one job at a time) matters because OpenAI's
-    batch queue processes jobs opportunistically against spare capacity --
-    submitting job N+1 only after job N fully finishes leaves that capacity
-    idle whenever the backend could have run both at once. judge_batch_size
-    and judge_max_concurrent_jobs in config.yaml are sized together so the
-    pool's combined reserved tokens (prompt + max_output_tokens per request,
-    summed across every in-flight job) stay under whichever provider's
-    org-wide quota applies -- OpenAI enforces one (2,000,000 for this
-    account) and rejects a job outright if exceeded; Gemini hasn't hit one
-    yet but the same margin is kept regardless of provider.
-    """
-    # Migrate the legacy single-job format (from before concurrent pools
-    # existed) into the pool, so a job already in flight under the old key
-    # isn't lost or resubmitted.
-    legacy = state.get_pending_judge_batch()
-    if legacy:
-        provider = legacy.get("provider", config["llm"]["judge"]["provider"])
-        state.add_pending_judge_batch(legacy["batch_id"], legacy["chunks"], provider)
-        state.clear_pending_judge_batch()
+    answered: set[int] = set()
 
-    # Total reserved-token budget across ALL concurrently in-flight jobs, not
-    # just a job count -- matters right after a config change (e.g. shrinking
-    # judge_batch_job_max_chunks to enable more concurrency): a queue built
-    # under the OLD, larger chunk size can still have oversized items in it,
-    # and a legacy-migrated job may also be larger than the current setting.
-    # Sizing the budget off the current (possibly just-lowered) max-chunks
-    # value keeps total exposure the same regardless of how it's split.
-    max_chunks_per_job = config["pipeline"]["judge_batch_job_max_chunks"]
-    max_total_chunks_in_flight = max_chunks_per_job * max_concurrent
+    def spend_round(row_id: int) -> None:
+        state.record_round_attempt(row_id)
+        state.finalize_status(row_id, min_passing, max_rounds)
+        answered.add(row_id)
 
-    while True:
-        pending = state.get_pending_judge_batches()
-        chunks_in_flight = sum(len(p["chunks"]) for p in pending)
+    word_batches = list(batching.make_batches(pending, config["pipeline"]["batch_size"]))
+    logger.info("generation: %d word(s) in %d chunk(s) on %s",
+                len(pending), len(word_batches), config["llm"]["generator"]["model"])
 
-        while len(pending) < max_concurrent:
-            sub_batch = state.pop_judge_queue_item()
-            if sub_batch is None:
-                break
-            if pending and chunks_in_flight + len(sub_batch) > max_total_chunks_in_flight:
-                # Adding this now risks exceeding the safe token budget while
-                # other (possibly differently-sized) jobs are still in
-                # flight. Defer it rather than risk an outright rejection --
-                # it'll be picked up once something currently pending frees
-                # up room.
-                state.push_judge_queue_item_front(sub_batch)
-                break
-            try:
-                provider = config["llm"]["judge"]["provider"]
-                batch_id = judge.submit_judge_batch_job(sub_batch, config, prompts_dir)
-            except Exception:
-                logger.exception(
-                    "failed to submit judge sub-batch (%d chunks); returning it to the queue for retry", len(sub_batch),
-                )
-                state.push_judge_queue_item_front(sub_batch)
-                break
-            state.add_pending_judge_batch(batch_id, sub_batch, provider)
-            pending = state.get_pending_judge_batches()
-            chunks_in_flight += len(sub_batch)
+    def generate(batch: list[dict]) -> list[dict]:
+        return generator.generate_chunk(batch, config, prompts_dir)
 
-        if not pending:
-            return
-
-        any_finished = False
-        for p in pending:
-            job = judge.check_batch_status(p["batch_id"], p["provider"])
-            if not judge.is_terminal(job, p["provider"]):
-                continue
-            any_finished = True
-            if not judge.is_batch_successful(job, p["provider"]):
-                logger.error("judge batch job %s did not succeed; affected words stay pending", p["batch_id"])
-            results_by_custom_id = judge.fetch_judge_batch_results(job, p["chunks"], p["provider"])
-            _apply_judge_results(p["chunks"], results_by_custom_id, state, paths, thresholds, min_passing, max_rounds)
-            state.remove_pending_judge_batch(p["batch_id"])
-
-        if not any_finished:
-            time.sleep(poll_interval_seconds)
-
-
-def _apply_generation_results(
-    word_batches: list[list[dict]],
-    results_by_chunk_id: dict[str, list[dict]],
-    state: PipelineState,
-    paths: dict,
-    embedding_model: str,
-    similarity_threshold: float,
-) -> list[list[dict]]:
-    """Runs local validation/dedup on one generation job's results. Returns
-    the judge-ready chunks (empty chunks, i.e. words with nothing surviving,
-    are simply omitted)."""
     judge_chunks: list[list[dict]] = []
-    for i, batch in enumerate(word_batches):
-        gen_results = results_by_chunk_id.get(str(i))
+    done = 0
+    for batch, gen_results in _map_chunks(word_batches, generate, config, "generation"):
         if gen_results is None:
-            logger.error("no generation result for chunk %d (%d word(s)); leaving pending for another round", i, len(batch))
-            jsonl_storage.append_jsonl(paths["rejected"], [
-                {"row_id": r["row_id"], "status": "FAILED", "stage": "generation", "reason": "no batch response for this chunk"}
-                for r in batch
-            ])
             continue
-        judge_chunk = _process_generation_results(
-            batch, gen_results, state, paths, embedding_model, similarity_threshold,
-        )
-        if judge_chunk:
-            judge_chunks.append(judge_chunk)
-        state.save()
-    return judge_chunks
+        chunk = _process_generation_results(batch, gen_results, state, paths, embedding_model, similarity_threshold)
+        to_judge = {item["row_id"] for item in chunk}
+        # The generator answered, and nothing it produced for these words survived
+        # validation or dedup: the round's outcome is already known.
+        for record in batch:
+            if record["row_id"] not in to_judge:
+                spend_round(record["row_id"])
+        if chunk:
+            judge_chunks.append(chunk)
+        done += 1
+        if done % save_every == 0:
+            state.save()
+            logger.info("generation: %d/%d chunk(s) done", done, len(word_batches))
+    state.save()
 
-
-def _drain_generation_queue(
-    config: dict,
-    prompts_dir: str,
-    state: PipelineState,
-    paths: dict,
-    embedding_model: str,
-    similarity_threshold: float,
-    max_concurrent: int = 1,
-    poll_interval_seconds: int = 30,
-) -> list[list[dict]]:
-    """Generation-side counterpart to _drain_judge_queue: runs a pool of up to
-    `max_concurrent` generation batch jobs at once, refilled from
-    state's generation_queue as jobs finish, until the queue is empty and
-    nothing is left in flight. Returns the combined judge-ready chunks from
-    every job that finished. See _drain_judge_queue for the full rationale
-    (concurrency against opportunistic batch-queue capacity; combined
-    reserved-token budget kept under whichever provider's org-wide quota
-    applies)."""
-    legacy = state.get_pending_generation_batch()
-    if legacy:
-        provider = legacy.get("provider", config["llm"]["generator"]["provider"])
-        state.add_pending_generation_batch(legacy["job_name"], legacy["chunks"], provider)
-        state.clear_pending_generation_batch()
-
-    max_chunks_per_job = config["pipeline"]["generation_batch_job_max_chunks"]
-    max_total_chunks_in_flight = max_chunks_per_job * max_concurrent
-
-    all_judge_chunks: list[list[dict]] = []
-    while True:
-        pending = state.get_pending_generation_batches()
-        chunks_in_flight = sum(len(p["chunks"]) for p in pending)
-
-        while len(pending) < max_concurrent:
-            sub_batch = state.pop_generation_queue_item()
-            if sub_batch is None:
-                break
-            if pending and chunks_in_flight + len(sub_batch) > max_total_chunks_in_flight:
-                state.push_generation_queue_item_front(sub_batch)
-                break
-            try:
-                provider = config["llm"]["generator"]["provider"]
-                job_name = generator.submit_generation_batch_job(sub_batch, config, prompts_dir)
-            except Exception:
-                logger.exception(
-                    "failed to submit generation sub-batch (%d chunks); returning it to the queue for retry", len(sub_batch),
-                )
-                state.push_generation_queue_item_front(sub_batch)
-                break
-            state.add_pending_generation_batch(job_name, sub_batch, provider)
-            pending = state.get_pending_generation_batches()
-            chunks_in_flight += len(sub_batch)
-
-        if not pending:
-            return all_judge_chunks
-
-        any_finished = False
-        for p in pending:
-            job = generator.check_batch_status(p["job_name"], p["provider"])
-            if not generator.is_terminal(job, p["provider"]):
-                continue
-            any_finished = True
-            if not generator.is_batch_successful(job, p["provider"]):
-                logger.error("generation batch job %s did not succeed; affected words stay pending", p["job_name"])
-            results_by_chunk_id = generator.fetch_generation_batch_results(job, p["chunks"], p["provider"])
-            judge_chunks = _apply_generation_results(
-                p["chunks"], results_by_chunk_id, state, paths, embedding_model, similarity_threshold,
-            )
-            all_judge_chunks.extend(judge_chunks)
-            state.remove_pending_generation_batch(p["job_name"])
-
-        if not any_finished:
-            time.sleep(poll_interval_seconds)
+    logger.info("judging: %d chunk(s) on %s", len(judge_chunks), config["llm"]["judge"]["model"])
+    _judge_chunks(judge_chunks, config, prompts_dir, state, paths, "judging",
+                  on_judged=lambda chunk: [spend_round(item["row_id"]) for item in chunk])
+    return answered
 
 
 def export_final(all_records: list[dict], state: PipelineState, paths: dict) -> None:
@@ -433,97 +395,53 @@ def export_final(all_records: list[dict], state: PipelineState, paths: dict) -> 
     logger.info("exported %d accepted sentences to %s", len(final_records), paths["data_final"])
 
 
-_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def _complete_pending_generation_raw_log(state: PipelineState, paths: dict, config: dict) -> None:
-    """If a generation batch job is still tracked as pending (legacy single-job
-    form, or the new pool form), poll it (read-only -- no new request
-    submitted, no new spend) and flush its raw output to disk without running
-    validation/dedup yet. Used by replay_from_raw() so an already-submitted,
-    already-paid-for job's results get captured without triggering any *new*
-    generation API usage."""
-    jobs = []
-    legacy = state.get_pending_generation_batch()
-    if legacy:
-        provider = legacy.get("provider", config["llm"]["generator"]["provider"])
-        jobs.append((legacy["job_name"], legacy["chunks"], provider))
-    for p in state.get_pending_generation_batches():
-        jobs.append((p["job_name"], p["chunks"], p["provider"]))
-
-    for job_name, word_batches, provider in jobs:
-        logger.info("polling existing generation batch job %s to complete the raw log (read-only, no new requests)...", job_name)
-        final_job = generator.poll_generation_batch_job(job_name, provider, poll_interval_seconds=30)
-        if not generator.is_batch_successful(final_job, provider):
-            logger.error("generation batch job %s did not succeed; some words may be missing this round's data", job_name)
-        results_by_chunk_id = generator.fetch_generation_batch_results(final_job, word_batches, provider)
-        for i in range(len(word_batches)):
-            gen_results = results_by_chunk_id.get(str(i))
-            if gen_results is not None:
-                jsonl_storage.append_jsonl(paths["raw"], gen_results)
-
-    state.clear_pending_generation_batch()
-    for job_name, _, _ in jobs:
-        state.remove_pending_generation_batch(job_name)
-    state.clear_pending_generation_batch()
-
-
-def replay_from_raw(config_path: str = "config/config.yaml") -> None:
-    """Reprocesses whatever generator output already exists in data/raw's raw
-    log -- merging every word's candidate sentences across ALL prior
-    generation attempts into one combined pool -- and judges them, WITHOUT
-    calling the generator/Gemini for anything new. Words still short of their
-    passing quota after this are left "pending" for a future run() call once
-    you're ready to spend more Gemini credits on fresh generation.
-    """
+def _load_run(config_path: str, input_file: str | None = None):
     load_dotenv(os.path.join(_PROJECT_ROOT, ".env"))
     config = load_config(config_path)
+    if input_file:
+        # Overrides paths.input_file for this run only, so a pilot on a handful
+        # of words needs no config edit (and no edit to remember to revert).
+        config["paths"]["input_file"] = input_file
+        # ...and runs in its own directory. State is keyed by row_id, so a
+        # sample file's row 1 would otherwise collide with the real corpus's
+        # row 1 in data/state.json and quietly generate for the wrong word.
+        sandbox = os.path.join("data", "pilots", os.path.splitext(os.path.basename(input_file))[0])
+        for key in ("data_raw", "data_processed", "data_rejected", "data_final", "state_file"):
+            value = config["paths"][key]
+            if value.startswith("data/"):
+                config["paths"][key] = os.path.join(sandbox, value[len("data/"):])
     setup_logging(config)
+    logger.info("loading input words from %s", config["paths"]["input_file"])
+    all_records = excel_storage.read_words(config["paths"]["input_file"])
+    logger.info("loaded %d words", len(all_records))
+    state = PipelineState(config["paths"]["state_file"])
+    for r in all_records:
+        state.ensure_word(r)
+    state.save()
+    logger.info("Vertex AI project=%s location=%s generator=%s judge=%s",
+                config["vertex"]["project"], config["vertex"]["location"],
+                config["llm"]["generator"]["model"], config["llm"]["judge"]["model"])
+    return config, all_records, state
 
-    paths = {
-        "raw": os.path.join(config["paths"]["data_raw"], "generated.jsonl"),
-        "processed": os.path.join(config["paths"]["data_processed"], "judged.jsonl"),
-        "rejected": os.path.join(config["paths"]["data_rejected"], "rejected.jsonl"),
-        "data_final": config["paths"]["data_final"],
-        "logs_dir": config["paths"]["logs_dir"],
-    }
+
+def replay_from_raw(config_path: str = "config/config.yaml", input_file: str | None = None) -> None:
+    """Reprocesses whatever generator output already exists in data/raw's raw
+    log -- merging every word's candidate sentences across ALL prior generation
+    attempts into one combined pool -- and judges them, WITHOUT generating
+    anything new. Words still short of their quota afterwards stay pending for a
+    normal run. Replay spends no rounds: nothing was generated.
+    """
+    config, all_records, state = _load_run(config_path, input_file)
+    paths = _paths(config)
     prompts_dir = config["paths"]["prompts_dir"]
+    check_config_invariants(config)
+    judge.check_config(config, prompts_dir)
     embedding_model = config["llm"]["embedding"]["model"]
     similarity_threshold = config["pipeline"]["near_duplicate_similarity_threshold"]
     min_passing = config["pipeline"]["min_passing_sentences_per_word"]
     max_rounds = config["pipeline"]["max_generation_rounds"]
     batch_size = config["pipeline"]["batch_size"]
-    judge_batch_job_max_chunks = config["pipeline"]["judge_batch_job_max_chunks"]
-    judge_max_concurrent_jobs = config["pipeline"].get("judge_max_concurrent_jobs", 1)
-    thresholds = config["judge_thresholds"]
 
-    all_records = excel_storage.read_words(config["paths"]["input_file"])
-    state = PipelineState(config["paths"]["state_file"])
-    for r in all_records:
-        state.ensure_word(r)
-    state.save()
-
-    _complete_pending_generation_raw_log(state, paths, config)
-
-    # Reconnect/drain any judge work left over from a prior interrupted run.
-    words_to_finalize: dict[int, dict] = {}
-    for sub_batch in state.get_judge_queue():
-        for chunk in sub_batch:
-            for item in chunk:
-                words_to_finalize.setdefault(item["row_id"], item)
-    pending_judge = state.get_pending_judge_batch()
-    if pending_judge:
-        for chunk in pending_judge["chunks"]:
-            for item in chunk:
-                words_to_finalize.setdefault(item["row_id"], item)
-    _drain_judge_queue(config, prompts_dir, state, paths, thresholds, min_passing, max_rounds, judge_max_concurrent_jobs)
-    for row_id in words_to_finalize:
-        state.finalize_status(row_id, min_passing, max_rounds)
-    if words_to_finalize:
-        state.save()
-
-    # Merge every word's candidate sentences across all prior raw generation
-    # attempts (e.g. an interrupted round 1 + round 2) into one combined pool.
     merged_by_row_id: dict[int, dict] = {}
     for rec in jsonl_storage.iter_jsonl(paths["raw"]):
         if not isinstance(rec, dict) or "sentences" not in rec:
@@ -544,294 +462,123 @@ def replay_from_raw(config_path: str = "config/config.yaml") -> None:
     merged_records = [rec for row_id, rec in merged_by_row_id.items() if row_id in pending_row_ids]
     logger.info("%d of those still need (more) sentences; reprocessing them now", len(merged_records))
 
-    if merged_records:
-        judge_chunks: list[list[dict]] = []
-        for batch in batching.make_batches(merged_records, batch_size):
-            chunk = _process_generation_results(batch, batch, state, paths, embedding_model, similarity_threshold)
-            if chunk:
-                judge_chunks.append(chunk)
+    try:
+        if merged_records:
+            judge_chunks: list[list[dict]] = []
+            for batch in batching.make_batches(merged_records, batch_size):
+                chunk = _process_generation_results(batch, batch, state, paths, embedding_model, similarity_threshold)
+                if chunk:
+                    judge_chunks.append(chunk)
             state.save()
-
-        if judge_chunks:
-            sub_batches = list(batching.make_batches(judge_chunks, judge_batch_job_max_chunks))
-            logger.info("replay: %d judge chunk(s) split into %d sequential sub-job(s)", len(judge_chunks), len(sub_batches))
-            state.set_judge_queue(sub_batches)
-            _drain_judge_queue(config, prompts_dir, state, paths, thresholds, min_passing, max_rounds, judge_max_concurrent_jobs)
-
-        for r in pending_words:
-            state.finalize_status(r["row_id"], min_passing, max_rounds)
+            _judge_chunks(judge_chunks, config, prompts_dir, state, paths, "replay judging",
+                          on_judged=lambda chunk: [state.finalize_status(item["row_id"], min_passing, max_rounds)
+                                                   for item in chunk])
+            for r in pending_words:
+                state.finalize_status(r["row_id"], min_passing, max_rounds)
+        else:
+            logger.info("nothing to replay -- all words already satisfied")
+    finally:
         state.save()
-    else:
-        logger.info("nothing to replay -- all words already satisfied")
 
     export_final(all_records, state, paths)
     still_short = state.words_needing_round(all_records, min_passing)
-    logger.info(
-        "replay complete: %s -- %d word(s) still need fresh Gemini generation in a future run() call",
-        state.summary(), len(still_short),
-    )
+    logger.info("replay complete: %s -- %d word(s) still need fresh generation in a normal run",
+                state.summary(), len(still_short))
 
 
-def run(config_path: str = "config/config.yaml") -> None:
-    # Explicit path rather than load_dotenv()'s stack-frame auto-discovery,
-    # which is fragile (breaks under exec-from-stdin, differs by caller).
-    load_dotenv(os.path.join(_PROJECT_ROOT, ".env"))
-    config = load_config(config_path)
-    setup_logging(config)
+def check_config_invariants(config: dict) -> None:
+    """Fail on the main thread, before any spend, for config that silently
+    breaks a design rule the rest of the code assumes."""
+    generator_model = config["llm"]["generator"]["model"]
+    judge_model = config["llm"]["judge"]["model"]
 
-    paths = {
-        "raw": os.path.join(config["paths"]["data_raw"], "generated.jsonl"),
-        "processed": os.path.join(config["paths"]["data_processed"], "judged.jsonl"),
-        "rejected": os.path.join(config["paths"]["data_rejected"], "rejected.jsonl"),
-        "data_final": config["paths"]["data_final"],
-        "logs_dir": config["paths"]["logs_dir"],
-    }
+    # No model may both write a sentence and judge it. A model grading its own
+    # output is not an independent gate, and the judge is the only thing
+    # standing between a weak sentence and the corpus. Refused rather than
+    # warned: a warning scrolls past in a multi-hour run, and by the time anyone
+    # reads it the corpus already holds sentences nothing independently checked.
+    if generator_model == judge_model:
+        raise ValueError(
+            f"llm.generator.model and llm.judge.model are both {generator_model!r}; "
+            "a model must never judge its own sentences"
+        )
+
+    # `dim in thresholds` skips any dimension with no threshold, so a typo'd or
+    # deleted key removes that dimension from the gate without a word.
+    missing = sorted(set(validation.DIMENSION_KEYS) - set(config["judge_thresholds"]))
+    unknown = sorted(set(config["judge_thresholds"]) - set(validation.DIMENSION_KEYS))
+    if missing or unknown:
+        raise ValueError(
+            f"judge_thresholds must name exactly the judged dimensions; "
+            f"missing={missing} unknown={unknown}"
+        )
+
+
+def run(config_path: str = "config/config.yaml", input_file: str | None = None) -> None:
+    config, all_records, state = _load_run(config_path, input_file)
+    paths = _paths(config)
     prompts_dir = config["paths"]["prompts_dir"]
-    embedding_model = config["llm"]["embedding"]["model"]
-    similarity_threshold = config["pipeline"]["near_duplicate_similarity_threshold"]
+    check_config_invariants(config)
+    generator.check_config(config, prompts_dir)
+    judge.check_config(config, prompts_dir)
     min_passing = config["pipeline"]["min_passing_sentences_per_word"]
-    max_rounds = config["pipeline"]["max_generation_rounds"]
-    batch_size = config["pipeline"]["batch_size"]
-    # Default is intentionally large (effectively "one job") for backward
-    # compatibility with Gemini-only configs that predate this cap -- Gemini
-    # has handled a full 620-chunk round in one job with no issue.
-    generation_batch_job_max_chunks = config["pipeline"].get("generation_batch_job_max_chunks", 1000)
-    generation_max_concurrent_jobs = config["pipeline"].get("generation_max_concurrent_jobs", 1)
-    judge_batch_job_max_chunks = config["pipeline"]["judge_batch_job_max_chunks"]
-    judge_max_concurrent_jobs = config["pipeline"].get("judge_max_concurrent_jobs", 1)
-    thresholds = config["judge_thresholds"]
-
-    logger.info("loading input words from %s", config["paths"]["input_file"])
-    all_records = excel_storage.read_words(config["paths"]["input_file"])
-    logger.info("loaded %d words", len(all_records))
-
-    state = PipelineState(config["paths"]["state_file"])
-    for r in all_records:
-        state.ensure_word(r)
-    state.save()
-
-    # Reconnect to any batch job left in-flight by a previous, interrupted run
-    # instead of silently losing/resubmitting (and double-paying for) it --
-    # generation queue/pool first (draining it produces judge chunks), then
-    # judge queue/pool. Words touched here need finalize_status too (the
-    # round loop below only finalizes words it processed itself), or they'd
-    # stay "pending" forever even once they have enough accepted sentences.
-    words_to_finalize: dict[int, dict] = {}
-
-    for sub_batch in state.get_generation_queue():
-        for chunk in sub_batch:
-            for item in chunk:
-                words_to_finalize.setdefault(item["row_id"], item)
-    for p in state.get_pending_generation_batches():
-        for chunk in p["chunks"]:
-            for item in chunk:
-                words_to_finalize.setdefault(item["row_id"], item)
-    legacy_gen = state.get_pending_generation_batch()
-    if legacy_gen:
-        for batch in legacy_gen["chunks"]:
-            for r in batch:
-                words_to_finalize.setdefault(r["row_id"], r)
-
-    leftover_judge_chunks = _drain_generation_queue(
-        config, prompts_dir, state, paths, embedding_model, similarity_threshold, generation_max_concurrent_jobs,
-    )
-    if leftover_judge_chunks:
-        sub_batches = list(batching.make_batches(leftover_judge_chunks, judge_batch_job_max_chunks))
-        state.set_judge_queue(state.get_judge_queue() + sub_batches)
-
-    for sub_batch in state.get_judge_queue():
-        for chunk in sub_batch:
-            for item in chunk:
-                words_to_finalize.setdefault(item["row_id"], item)
-    for p in state.get_pending_judge_batches():
-        for chunk in p["chunks"]:
-            for item in chunk:
-                words_to_finalize.setdefault(item["row_id"], item)
-    legacy_judge = state.get_pending_judge_batch()
-    if legacy_judge:
-        for chunk in legacy_judge["chunks"]:
-            for item in chunk:
-                words_to_finalize.setdefault(item["row_id"], item)
-
-    _drain_judge_queue(config, prompts_dir, state, paths, thresholds, min_passing, max_rounds, judge_max_concurrent_jobs)
-
-    for row_id in words_to_finalize:
-        state.finalize_status(row_id, min_passing, max_rounds)
-    if words_to_finalize:
-        state.save()
-
-    for round_num in range(1, max_rounds + 1):
-        pending = state.words_needing_round(all_records, min_passing)
-        if not pending:
-            logger.info("all words satisfied after round %d", round_num - 1)
-            break
-
-        logger.info("round %d/%d: %d word(s) need (more) sentences", round_num, max_rounds, len(pending))
-        for r in pending:
-            state.record_round_attempt(r["row_id"])
-        word_batches = list(batching.make_batches(pending, batch_size))
-
-        gen_sub_batches = list(batching.make_batches(word_batches, generation_batch_job_max_chunks))
-        logger.info(
-            "round %d: %d word-batch(es) split into %d generation sub-job(s) of <=%d chunks each",
-            round_num, len(word_batches), len(gen_sub_batches), generation_batch_job_max_chunks,
-        )
-        state.set_generation_queue(gen_sub_batches)
-        judge_chunks = _drain_generation_queue(
-            config, prompts_dir, state, paths, embedding_model, similarity_threshold, generation_max_concurrent_jobs,
-        )
-
-        if not judge_chunks:
-            logger.info("round %d: nothing survived to judge", round_num)
-        else:
-            sub_batches = list(batching.make_batches(judge_chunks, judge_batch_job_max_chunks))
-            logger.info(
-                "round %d: %d judge chunk(s) split into %d sub-job(s) of <=%d chunks each",
-                round_num, len(judge_chunks), len(sub_batches), judge_batch_job_max_chunks,
-            )
-            state.set_judge_queue(sub_batches)
-            _drain_judge_queue(config, prompts_dir, state, paths, thresholds, min_passing, max_rounds, judge_max_concurrent_jobs)
-
-        for r in pending:
-            state.finalize_status(r["row_id"], min_passing, max_rounds)
-        state.save()
-
-    export_final(all_records, state, paths)
-    logger.info("pipeline complete: %s", state.summary())
-
-
-def _process_word_batch_synchronously(
-    batch: list[dict],
-    config: dict,
-    prompts_dir: str,
-    state: PipelineState,
-    paths: dict,
-    embedding_model: str,
-    similarity_threshold: float,
-    thresholds: dict,
-    min_passing: int,
-    max_rounds: int,
-    state_lock: threading.Lock,
-) -> None:
-    """Runs one word-batch fully through generate -> validate/dedup -> judge
-    -> apply, entirely via synchronous (non-batch-API) calls. Used when a
-    provider's async Batch API is unavailable -- no per-provider token-cap
-    concerns apply since there's no batch job to size.
-
-    Safe to call from multiple threads concurrently: all reads/writes of
-    `state` are serialized via `state_lock`, while the slow network calls
-    (generate_batch/judge_batch) run without holding it, so threads overlap
-    during the actual waiting."""
-    row_ids = [r["row_id"] for r in batch]
-    try:
-        gen_results = generator.generate_batch(batch, config, prompts_dir)
-    except Exception:
-        logger.exception("synchronous generation failed for row_ids=%s; leaving pending for another round", row_ids)
-        return
-
-    with state_lock:
-        judge_chunk = _process_generation_results(
-            batch, gen_results, state, paths, embedding_model, similarity_threshold,
-        )
-
-    if not judge_chunk:
-        logger.info("nothing survived to judge for row_ids=%s", row_ids)
-        return
+    word_rounds = config["pipeline"]["max_generation_rounds"]
+    # A round lost to an outage spends no word's budget, so those words are still
+    # owed rounds. The loop therefore runs past max_generation_rounds while it
+    # keeps making progress, up to a hard cap; a round that changes nothing ends
+    # the run. Each word's own budget is still max_generation_rounds.
+    max_loops = word_rounds + config["execution"]["extra_rounds"]
 
     try:
-        judge_results = judge.judge_batch(judge_chunk, config, prompts_dir)
-    except Exception:
-        logger.exception("synchronous judging failed for row_ids=%s; leaving pending for another round", row_ids)
-        return
-
-    with state_lock:
-        _apply_judge_results(
-            [judge_chunk], {"chunk-0": judge_results}, state, paths, thresholds, min_passing, max_rounds,
-        )
-
-
-def run_synchronous(config_path: str = "config/config.yaml", max_workers: int | None = None) -> None:
-    """Fallback execution mode for when a provider's async Batch API is
-    unavailable (e.g. the OpenAI Batch API file-access outage encountered on
-    2026-08-31, confirmed account-wide and unrelated to this codebase):
-    processes every pending word-batch via plain synchronous calls
-    (generator.generate_batch / judge.judge_batch), a handful at a time via a
-    thread pool since these are independent, I/O-bound HTTP calls. No batch
-    jobs, no queues, no token-cap concerns -- just N workers making regular
-    API calls. Costs full price (no ~50% batch discount) in exchange for
-    working regardless of Batch API availability.
-    """
-    load_dotenv(os.path.join(_PROJECT_ROOT, ".env"))
-    config = load_config(config_path)
-    setup_logging(config)
-
-    paths = {
-        "raw": os.path.join(config["paths"]["data_raw"], "generated.jsonl"),
-        "processed": os.path.join(config["paths"]["data_processed"], "judged.jsonl"),
-        "rejected": os.path.join(config["paths"]["data_rejected"], "rejected.jsonl"),
-        "data_final": config["paths"]["data_final"],
-        "logs_dir": config["paths"]["logs_dir"],
-    }
-    prompts_dir = config["paths"]["prompts_dir"]
-    embedding_model = config["llm"]["embedding"]["model"]
-    similarity_threshold = config["pipeline"]["near_duplicate_similarity_threshold"]
-    min_passing = config["pipeline"]["min_passing_sentences_per_word"]
-    max_rounds = config["pipeline"]["max_generation_rounds"]
-    batch_size = config["pipeline"]["batch_size"]
-    thresholds = config["judge_thresholds"]
-    if max_workers is None:
-        max_workers = config["pipeline"].get("sync_max_workers", 5)
-
-    logger.info("loading input words from %s", config["paths"]["input_file"])
-    all_records = excel_storage.read_words(config["paths"]["input_file"])
-    logger.info("loaded %d words", len(all_records))
-
-    state = PipelineState(config["paths"]["state_file"])
-    for r in all_records:
-        state.ensure_word(r)
-    state.save()
-
-    state_lock = threading.Lock()
-
-    for round_num in range(1, max_rounds + 1):
-        with state_lock:
+        for round_num in range(1, max_loops + 1):
             pending = state.words_needing_round(all_records, min_passing)
-        if not pending:
-            logger.info("all words satisfied after round %d", round_num - 1)
-            break
-
-        logger.info("round %d/%d (synchronous): %d word(s) need (more) sentences", round_num, max_rounds, len(pending))
-        with state_lock:
-            for r in pending:
-                state.record_round_attempt(r["row_id"])
+            if not pending:
+                logger.info("all words satisfied after round %d", round_num - 1)
+                break
+            logger.info("round %d/%d: %d word(s) need (more) sentences", round_num, max_loops, len(pending))
+            before = _progress_snapshot(state, pending)
+            answered = _run_round(pending, config, prompts_dir, state, paths)
+            unanswered = len(pending) - len(answered)
+            if unanswered:
+                logger.warning(
+                    "round %d: %d word(s) got no answer because their API calls kept failing; "
+                    "they keep their remaining rounds", round_num, unanswered,
+                )
             state.save()
-        word_batches = list(batching.make_batches(pending, batch_size))
-        logger.info("round %d: %d word-batch(es), %d worker(s)", round_num, len(word_batches), max_workers)
-
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = {
-                pool.submit(
-                    _process_word_batch_synchronously,
-                    batch, config, prompts_dir, state, paths, embedding_model, similarity_threshold,
-                    thresholds, min_passing, max_rounds, state_lock,
-                ): batch
-                for batch in word_batches
-            }
-            done_count = 0
-            for future in as_completed(futures):
-                done_count += 1
-                batch = futures[future]
-                try:
-                    future.result()
-                except Exception:
-                    logger.exception("worker crashed for row_ids=%s", [r["row_id"] for r in batch])
-                if done_count % 10 == 0 or done_count == len(word_batches):
-                    logger.info("round %d: %d/%d word-batch(es) done", round_num, done_count, len(word_batches))
-
-        with state_lock:
-            for r in pending:
-                state.finalize_status(r["row_id"], min_passing, max_rounds)
-            state.save()
+            if _progress_snapshot(state, pending) == before:
+                logger.warning("round %d changed nothing; stopping instead of repeating it", round_num)
+                break
+    finally:
+        # Also runs when a permanent failure (e.g. an expired login mid-run)
+        # stops everything, so finished, paid-for work is kept.
+        state.save()
 
     export_final(all_records, state, paths)
     logger.info("pipeline complete: %s", state.summary())
+    _report_unfinished(state, all_records, min_passing)
+
+
+def _progress_snapshot(state: PipelineState, records: list[dict]) -> tuple:
+    return tuple(
+        (e["status"], e["rounds_attempted"], len(e["accepted"]))
+        for e in (state.get_word(r["row_id"]) for r in records)
+    )
+
+
+def _report_unfinished(state: PipelineState, all_records: list[dict], min_passing: int) -> None:
+    """Say why words are unfinished, because the two causes need different
+    responses: an API that kept failing, versus rounds the run had no loops left
+    to spend."""
+    pending = [state.get_word(r["row_id"]) for r in state.words_needing_round(all_records, min_passing)]
+    no_answer = sum(1 for e in pending if e["rounds_attempted"] == 0)
+    owed = len(pending) - no_answer
+    if no_answer:
+        logger.warning(
+            "%d word(s) never got a model answer because their API calls kept failing. "
+            "Check the log for the underlying error, then re-run the same command.", no_answer,
+        )
+    if owed:
+        logger.warning(
+            "%d word(s) are still owed generation rounds: the run hit its loop cap "
+            "(execution.extra_rounds). Re-run the same command to finish them.", owed,
+        )

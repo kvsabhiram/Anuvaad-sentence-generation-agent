@@ -2,6 +2,10 @@
 resumed without re-processing already-completed words or losing accepted
 sentences.
 
+`rounds_attempted` counts only rounds that produced a real answer about the
+word -- see record_round_attempt. It drives `exhausted`, so counting failed API
+calls here would give up on usable words for reasons unrelated to the words.
+
 Embeddings are deliberately NOT persisted here (they would make this file
 huge at this scale). On resume, orchestrator.py re-embeds only the already
 -accepted sentences of words that still need more rounds, which is cheap
@@ -58,6 +62,9 @@ class PipelineState:
         return pending
 
     def record_round_attempt(self, row_id: int) -> None:
+        """Call only once the generator has answered for this word and whatever
+        survived validation has been judged -- never for a round whose API calls
+        failed."""
         self._data["words"][str(row_id)]["rounds_attempted"] += 1
 
     def add_accepted(self, row_id: int, sentence_records: list[dict]) -> None:
@@ -68,10 +75,20 @@ class PipelineState:
         return entry["accepted"] if entry else []
 
     def next_sentence_suffix(self, row_id: int) -> int:
-        """1-based suffix for the next sentence_id to mint for this word,
-        continuing the count across generation rounds."""
+        """1-based suffix for the next sentence_id to mint for this word: one past
+        the highest suffix it has accepted.
+
+        NOT len(accepted) + 1. Accepted ids have gaps wherever the judge rejected a
+        candidate mid-sequence, and counting from the length re-mints an id that is
+        already taken -- which is how the existing corpus ended up with 70
+        sentence_ids that each name two different sentences (e.g. word 147
+        accepted "147_3" in round 1, then round 2 numbered from 2 and accepted its
+        own "147_3").
+        """
         entry = self.get_word(row_id)
-        return len(entry["accepted"]) + 1 if entry else 1
+        if not entry or not entry["accepted"]:
+            return 1
+        return max(int(a["sentence_id"].rsplit("_", 1)[1]) for a in entry["accepted"]) + 1
 
     def finalize_status(self, row_id: int, min_passing: int, max_rounds: int) -> None:
         entry = self._data["words"][str(row_id)]
@@ -93,132 +110,6 @@ class PipelineState:
         entry = self._data["words"][str(row_id)]
         entry["status"] = "pending"
         entry["rounds_attempted"] = 0
-
-    def set_pending_judge_batch(self, batch_id: str, chunks: list[list[dict]], provider: str) -> None:
-        """Legacy single-job form, kept only so old state.json files (and any
-        live job already tracked this way) still parse; see
-        add_pending_judge_batch for the current multi-job form."""
-        self._data["pending_judge_batch"] = {"batch_id": batch_id, "chunks": chunks, "provider": provider}
-        self.save()
-
-    def get_pending_judge_batch(self) -> dict | None:
-        return self._data.get("pending_judge_batch")
-
-    def clear_pending_judge_batch(self) -> None:
-        self._data.pop("pending_judge_batch", None)
-        self.save()
-
-    def add_pending_judge_batch(self, batch_id: str, chunks: list[list[dict]], provider: str) -> None:
-        """Persist one in-flight judge batch job (of possibly several running
-        concurrently) so a restart can reconnect and poll/apply it instead of
-        resubmitting (and double-paying for) the same work. `provider` (the
-        one actually used to submit it) is stored alongside so a resume
-        reconnects correctly even if config.yaml's judge provider setting has
-        since changed."""
-        pending = self._data.setdefault("pending_judge_batches", [])
-        pending.append({"batch_id": batch_id, "chunks": chunks, "provider": provider})
-        self.save()
-
-    def get_pending_judge_batches(self) -> list[dict]:
-        return self._data.get("pending_judge_batches", [])
-
-    def remove_pending_judge_batch(self, batch_id: str) -> None:
-        pending = self._data.get("pending_judge_batches", [])
-        self._data["pending_judge_batches"] = [p for p in pending if p["batch_id"] != batch_id]
-        self.save()
-
-    def set_pending_generation_batch(self, job_name: str, chunks: list[list[dict]]) -> None:
-        """Persist an in-flight Gemini generation batch job so a restart can
-        reconnect instead of resubmitting (and double-paying for) the same work."""
-        self._data["pending_generation_batch"] = {"job_name": job_name, "chunks": chunks}
-        self.save()
-
-    def get_pending_generation_batch(self) -> dict | None:
-        return self._data.get("pending_generation_batch")
-
-    def clear_pending_generation_batch(self) -> None:
-        self._data.pop("pending_generation_batch", None)
-        self.save()
-
-    def set_judge_queue(self, sub_batches: list[list[list[dict]]]) -> None:
-        """Persist the full list of not-yet-submitted judge sub-batches for the
-        current round (each sub-batch is itself a list of chunks, sized to stay
-        under OpenAI's org-wide enqueued-token cap). Submitted one at a time --
-        see pending_judge_batch for the one currently in flight."""
-        self._data["judge_queue"] = sub_batches
-        self.save()
-
-    def get_judge_queue(self) -> list[list[list[dict]]]:
-        return self._data.get("judge_queue", [])
-
-    def pop_judge_queue_item(self) -> list[list[dict]] | None:
-        queue = self._data.get("judge_queue", [])
-        if not queue:
-            return None
-        item = queue.pop(0)
-        self._data["judge_queue"] = queue
-        self.save()
-        return item
-
-    def push_judge_queue_item_front(self, sub_batch: list[list[dict]]) -> None:
-        """Puts a sub-batch back at the front of the queue -- used when a
-        submission attempt fails or is deliberately deferred (e.g. to avoid
-        exceeding a token budget while other jobs are in flight), so the work
-        isn't silently dropped after being popped."""
-        queue = self._data.get("judge_queue", [])
-        queue.insert(0, sub_batch)
-        self._data["judge_queue"] = queue
-        self.save()
-
-    def clear_judge_queue(self) -> None:
-        self._data.pop("judge_queue", None)
-        self.save()
-
-    def add_pending_generation_batch(self, job_name: str, chunks: list[list[dict]], provider: str) -> None:
-        """Persist one in-flight generation batch job (of possibly several
-        running concurrently) so a restart can reconnect and poll/apply it
-        instead of resubmitting (and double-paying for) the same work.
-        Mirrors add_pending_judge_batch -- see there for why `provider` is
-        stored alongside."""
-        pending = self._data.setdefault("pending_generation_batches", [])
-        pending.append({"job_name": job_name, "chunks": chunks, "provider": provider})
-        self.save()
-
-    def get_pending_generation_batches(self) -> list[dict]:
-        return self._data.get("pending_generation_batches", [])
-
-    def remove_pending_generation_batch(self, job_name: str) -> None:
-        pending = self._data.get("pending_generation_batches", [])
-        self._data["pending_generation_batches"] = [p for p in pending if p["job_name"] != job_name]
-        self.save()
-
-    def set_generation_queue(self, sub_batches: list[list[list[dict]]]) -> None:
-        """Persist the full list of not-yet-submitted generation sub-batches
-        for the current round. Mirrors set_judge_queue."""
-        self._data["generation_queue"] = sub_batches
-        self.save()
-
-    def get_generation_queue(self) -> list[list[list[dict]]]:
-        return self._data.get("generation_queue", [])
-
-    def pop_generation_queue_item(self) -> list[list[dict]] | None:
-        queue = self._data.get("generation_queue", [])
-        if not queue:
-            return None
-        item = queue.pop(0)
-        self._data["generation_queue"] = queue
-        self.save()
-        return item
-
-    def push_generation_queue_item_front(self, sub_batch: list[list[dict]]) -> None:
-        queue = self._data.get("generation_queue", [])
-        queue.insert(0, sub_batch)
-        self._data["generation_queue"] = queue
-        self.save()
-
-    def clear_generation_queue(self) -> None:
-        self._data.pop("generation_queue", None)
-        self.save()
 
     def summary(self) -> dict:
         statuses: dict[str, int] = {}

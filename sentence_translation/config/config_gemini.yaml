@@ -1,0 +1,341 @@
+# PIPELINE A -- Gemini. For every language Gemini reaches. The only other
+# pipeline is config_sarvam.yaml (Pipeline B: Sarvam translates, Gemini
+# judges), for the 2 languages Gemini does not reach at all (ks-IN, brx-IN).
+# config_mni.yaml is a documented override of THIS pipeline, not a third one,
+# for a language whose script one of these models struggles with.
+#
+# English -> Telugu translation pipeline configuration
+#
+# =============================================================================
+# WHICH MODEL DOES WHAT
+# =============================================================================
+# Every model call goes to Gemini on VERTEX AI (see `vertex:` below), billed to
+# the project's credits and authenticated by Application Default Credentials --
+# there are no API keys anywhere in this pipeline. Three roles, and they are
+# deliberately NOT all the same model:
+#
+#   TRANSLATION -- Tier 1 ....... gemini-3.5-flash-lite
+#       The whole-corpus English -> Telugu pass. All 158,490 sentences go
+#       through here once. Produces `telugu_sentence`.
+#
+#   TRANSLATION -- Tier 2 ....... gemini-3.7-flash
+#       Escalation only, for the ~11% of sentences Tier 1 gets wrong. MUST be a
+#       stronger model than Tier 1: those sentences are hard cases for flash-lite,
+#       and a stronger model is a far better bet than rerolling the one that
+#       just failed them.
+#
+#   TRANSLITERATION ............. gemini-3.7-flash  (rides on the judge)
+#       The Roman-script rendering of each Telugu sentence, exported as
+#       `telugu_romanized`. The judge returns it in the SAME response as its
+#       scores, so it costs no extra call. It is a deliverable, not a quality
+#       signal: if the judge omits it the sentence is still accepted on its
+#       scores and the omission is logged. It never causes a rejection.
+#
+#   JUDGING ..................... gemini-3.7-flash  (thinking LOW)
+#       Scores 7 quality dimensions per translation. Deliberately NOT the Tier-1
+#       model -- a model grading its own output is not an independent gate, and
+#       this is the only thing between a bad translation and the exported
+#       corpus. The largest stage: ~69% of all tokens.
+#
+# The accept/reject decision is made by NO model. pipeline/validation.py
+# recomputes it locally from the judge's per-dimension scores plus a local
+# cross-lingual embedding score the judge cannot influence.
+#
+# Volume: ~86.4M tokens across ~15,800 requests, measured per sentence from
+# live calls on a 384-sentence stratified sample. At synchronous list prices
+# that is roughly $175 -- covered many times over by project credits. (It was
+# ~$90 on the Developer API's Batch Mode, but Vertex batch prediction accepts
+# only GCS/BigQuery input, not inline requests, so every call here is
+# synchronous and throughput comes from `execution.max_workers` instead.)
+# =============================================================================
+
+# Target language. Overridden by --language. Profiles live in
+# config/languages.yaml, which owns every script rule and threshold.
+language: te-IN
+
+vertex:
+  # Project NUMBER or ID. Authentication is whatever Application Default
+  # Credentials resolve to on the machine that runs the pipeline:
+  #   gcloud auth application-default login
+  #   gcloud auth application-default set-quota-project "$GOOGLE_CLOUD_PROJECT"
+  project: "${GOOGLE_CLOUD_PROJECT}"
+  # MUST be `global` (or the `us` / `eu` multi-regions). The Gemini 3.x models
+  # below are not served from single regions like us-central1 -- every call there
+  # returns 404. gemini-2.5-flash IS regional, which is why a us-central1 smoke
+  # test with that model proves auth works but says nothing about these models.
+  location: global
+
+execution:
+  # Concurrent API calls. Each worker holds one in-flight request; throughput
+  # scales with this until Vertex starts answering 429. Those 429s are retried,
+  # not counted as failures, so setting this too high costs speed, not data.
+  max_workers: 16
+  # A chunk whose call still fails after the retry policy below is re-run in a
+  # later pass instead of being recorded as a failed translation -- a quota or
+  # network error says nothing about translation quality. Chunks still failing
+  # after the last pass are left untouched for the next run.
+  chunk_retry_passes: 3
+  retry_pass_pause_seconds: 60
+  # Rounds may continue past the per-item budget while they keep making
+  # progress, because a round lost to an outage costs nothing and the work it
+  # touched is still owed its remaining attempts. This caps how far. A round
+  # that changes nothing always ends the run, whatever this says.
+  extra_rounds: 2
+  # state.json is rewritten on every save and grows to tens of MB over a full
+  # run, so saving after every chunk would dominate runtime. A crash loses at
+  # most this many chunks of work, which a re-run simply redoes.
+  save_every_chunks: 50
+  # google-genai sets NO request timeout by default, so a hung connection would
+  # block a worker thread forever -- silently, with no error. A timeout turns
+  # that into an ordinary retryable failure.
+  request_timeout_seconds: 180
+
+translation:
+  # NOTE: whether Gemini's Telugu matches a dedicated Indic MT engine's was
+  # never conclusively settled -- a 25-sentence pilot and a 384-sentence
+  # stratified run disagreed, and the controlled head-to-head was cut short.
+  # If translation quality disappoints in production, that is the first thing
+  # to re-examine.
+  tier1:
+    # `provider` is not a switch -- it is recorded against every exported
+    # sentence as provenance (translation_provider), so the corpus says what
+    # produced it.
+    provider: gemini-vertex
+    model: gemini-3.5-flash-lite
+    temperature: 0.0
+    max_output_tokens: 8192
+    # Sentences per request. 25 measured at 89.55 input tokens/sentence;
+    # larger chunks amortize the system prompt further but put more sentences
+    # at risk if one response comes back malformed.
+    chunk_size: 25
+    # Digits are kept as ASCII numerals, which is what the entity-preservation
+    # rule in pipeline/validation.py checks for. If you ever prompt for Telugu
+    # numerals instead, that check has to change with it.
+    source_language_code: en-IN
+    target_language_code: te-IN
+
+  # Tier 2: escalation only, for sentences that failed QC after Tier 1.
+  #
+  # This MUST be a different model from Tier 1 -- the sentences that reach here
+  # are the ones Tier 1 already got wrong -- AND a different model from the
+  # judge. pipeline/orchestrator.py:check_config_invariants refuses to start
+  # otherwise; see the judge block below for why that is a refusal and not a
+  # warning.
+  #
+  # NOT YET MEASURED ON THIS PIPELINE. Until 2026-09-18 this was
+  # gemini-3.7-flash, which is the judge's model, so escalated sentences were
+  # graded by the model that wrote them -- 14,222 accepted sentences, 9.2% of
+  # the corpus, carry that and are left as they are. gemini-2.5-flash is an
+  # older generation than Tier 1's gemini-3.5-flash-lite, so "stronger" is an
+  # assumption here, not a measurement: it may rescue fewer sentences than
+  # 3.7-flash did. Pilot with --limit before a full run, and check the Tier-2
+  # acceptance rate in the log.
+  #
+  # It is also the only model in this project served from a single region
+  # rather than `global`. If it 404s, that is why -- see the vertex block.
+  #
+  # Note on `temperature: 0.0` throughout this file: Gemini 3.x models ignore it,
+  # so output is NOT deterministic and a re-run may differ slightly. It is kept
+  # because the 384-sentence measurements behind every figure here were taken
+  # with it set.
+  tier2:
+    provider: gemini-vertex
+    model: gemini-2.5-flash
+    temperature: 0.0
+    # Raised from 8192 purely as headroom. With thinking off a 25-sentence chunk
+    # needs ~2,500 output tokens, so this is never reached -- and you are billed
+    # for tokens produced, not for the ceiling.
+    max_output_tokens: 16384
+    chunk_size: 25
+    # MUST be set for this model, and must be the integer form, not the
+    # thinking_level enum that Gemini 3.x uses.
+    #
+    # gemini-2.5-flash thinks by DEFAULT, and thinking tokens come out of
+    # max_output_tokens. The first Tier-2 run burned the whole 8,192 budget on
+    # reasoning and returned JSON cut off mid-string -- every such chunk was
+    # billed in full and produced nothing. Translation is not a reasoning task;
+    # Tier 1 does it with no thinking at all. 0 turns it off.
+    thinking_budget: 0
+
+judge:
+  provider: gemini-vertex
+  # Deliberately NOT any translation model -- not Tier 1, not Tier 2. A model
+  # grading its own output is not an independent gate, and the judge is the only
+  # thing standing between a bad translation and the exported corpus.
+  #
+  # check_config_invariants REFUSES to start if this matches either tier, rather
+  # than warning: a warning scrolls past in a multi-hour run, and by the time
+  # anyone reads it the corpus already holds sentences nothing checked
+  # independently. That is exactly how 14,222 sentences came to be judged by
+  # their own translator.
+  #
+  # Keep this model stable. It grades 100% of the corpus and every threshold in
+  # judge_thresholds was calibrated against it, so changing it judges later
+  # sentences by a different standard than the ones already accepted. When a
+  # third distinct model is needed, move a translation tier, not this.
+  model: gemini-3.7-flash
+  temperature: 0.0
+  max_output_tokens: 32768
+  # Gemini 3.x replaced the integer thinking_budget with a LOW/MEDIUM/HIGH enum
+  # and defaults to MEDIUM. Measured across 384 sentences: LOW emits zero
+  # thinking tokens, leaves output length essentially unchanged (176.5 vs 277.3
+  # tokens per judgement) and still agrees with MEDIUM on 96.1% of verdicts --
+  # with the disagreements falling in the STRICT direction, which is the safe
+  # way to be wrong. Thinking tokens bill at the output rate.
+  #
+  # gemini-3.5-flash-lite would be cheaper still, but it was measured LENIENT
+  # (passing 356/384 where this judge passes 342) -- it buys its savings by
+  # lowering the bar, which is not a trade worth making on the quality gate.
+  thinking_level: LOW
+  # Sentences per judge request. Each carries an English source plus its Telugu
+  # translation, so chunks run larger than a plain text batch.
+  chunk_size: 20
+
+# No `sarvam:` block here -- this is Pipeline A (Gemini only). ks-IN and
+# brx-IN, the 2 languages Gemini cannot reach, use config_sarvam.yaml instead.
+
+embedding:
+  provider: local
+  # Cross-lingual model: the English source and the Telugu translation must
+  # land in the SAME vector space for their cosine similarity to mean anything.
+  # (all-MiniLM-L6-v2, used by the sentence-generation pipeline, is
+  # English-only and would score every EN->TE pair as unrelated.)
+  model: intfloat/multilingual-e5-base
+  # e5 models are trained with these prefixes and degrade noticeably without
+  # them.
+  query_prefix: "query: "
+  passage_prefix: "passage: "
+
+pipeline:
+  # Sentences per work unit. A work unit is translated in full, then rule-
+  # checked, then judged, before the next one starts. Larger units keep the
+  # thread pool fed with more work at once; smaller ones make the judging
+  # stage start sooner. Resume is unaffected either way -- progress is saved
+  # every `execution.save_every_chunks` chunks, not per work unit.
+  batch_size: 20000
+  # 1 Tier-1 attempt, then 1 Tier-2 escalation. Only a response the model
+  # actually gave counts as an attempt; failed API calls do not.
+  max_attempts_per_sentence: 2
+
+# Deterministic, local rule checks run on every translation BEFORE it costs a
+# judge call. A failure here escalates straight to Tier 2.
+rules:
+  # These next two work as a pair, and the split matters:
+  #
+  # The script-ratio check now lives in config/languages.yaml as
+  # min_target_letter_ratio, per language. Romanized
+  # Telugu and wholly untranslated English both score 0.00, so anything above
+  # zero catches them. It is set at 0.50 (Latin letters may not outnumber
+  # Telugu ones) rather than higher because the translation prompt REQUIRES
+  # preserving brand names and technical terms -- a correct translation
+  # carrying one preserved entity legitimately lands around 0.6, and a
+  # stricter bar rejected exactly the entity preservation we asked for.
+  #
+  # max_latin_run_chars does the leakage detection instead: a preserved proper
+  # noun is short, while an untranslated English clause is long once spaces are
+  # stripped. That is the check that catches partial translation.
+  max_latin_run_chars: 25
+  # Telugu character count relative to the English source. Telugu needs more
+  # characters per word than English (conjuncts, longer inflections), so the
+  # upper bound is generous; the point is catching empty/truncated output at
+  # the low end and runaway repetition at the high end.
+  min_length_ratio: 0.50
+  max_length_ratio: 3.00
+  # Digit sequences in the English source must survive into the Telugu output
+  # (numerals_format is "international", so they should appear unchanged).
+  require_digit_preservation: true
+  # Near-duplicate detection among a word's own Telugu translations. BOTH
+  # conditions must hold before a translation is rejected as a duplicate.
+  #
+  # The cosine alone is not a usable test, and the full run proved it. Of the
+  # 4,723 sentences that ended in needs_review, 4,439 (94%) were rejected here,
+  # and inspecting them shows the rule was firing on subject matter rather than
+  # on duplication -- "We joined my father-in-law for golf on Saturday" and "We
+  # spent Sunday playing chess with my father-in-law" scored above 0.95.
+  #
+  # The cause is the embedding model's range, not the threshold's value.
+  # Measured across those 4,439 pairs, multilingual-e5-base scores a median
+  # 0.957 when the two ENGLISH sources share almost no words and 0.974 when the
+  # English is near-identical. The whole span from "different sentence" to
+  # "same sentence" is 0.016 wide, so no cut inside it separates the two. Every
+  # sentence set here is 5-15 sentences about one vocabulary word, so sibling
+  # translations are always on-subject and the rule fired constantly.
+  #
+  # Word overlap supplies the discrimination the cosine lacks (correlation with
+  # English overlap: 0.49, versus 0.37 for the cosine). At 0.70 the pair rule
+  # rejects 78 of those 4,439 -- and those 78 are real duplicates, e.g. "She
+  # submitted her Passport..." against "She submitted her renewed Passport...".
+  # It also newly rejects 0.00% of the translations already accepted, so
+  # re-running it cannot invalidate corpus that is already exported.
+  near_duplicate_similarity_threshold: 0.95
+  near_duplicate_token_overlap_threshold: 0.70
+
+# Final QC gate. These are enforced deterministically in
+# pipeline/validation.py from the judge's per-dimension scores -- the judge's
+# own "decision" and "overall_score" fields are recorded for audit only and are
+# never trusted as the source of truth.
+judge_thresholds:
+  meaning_preservation: 0.90
+  completeness: 0.90
+  hallucination: 0.90
+  target_word_accuracy: 0.85
+  grammar: 0.85
+  naturalness: 0.85
+  context_preservation: 0.80
+
+# Cross-lingual cosine similarity floor.
+#
+# Calibrated against measured scores from this exact model, not guessed:
+#     correct translation .................. 0.89 - 0.92
+#     correct, different phrasing .......... 0.90
+#     wrong object (shoes -> books) ........ 0.87
+#     negation flipped (went -> didn't go) . 0.85
+#     completely unrelated sentence ........ 0.73 - 0.74
+#
+# Two things follow from that spread, and the second one matters a lot:
+#
+#  1. 0.80 sits in the gap between "unrelated" (~0.74) and "correct" (~0.89),
+#     with margin on both sides. An earlier value of 0.75 was nearly touching
+#     the unrelated floor and would have let garbage through.
+#
+#  2. This check CANNOT police meaning. A flipped negation still scores 0.85 --
+#     above any threshold that wouldn't also reject correct translations. So
+#     this is a gross-failure detector (wrong language, unrelated output,
+#     garbage) and nothing more. Meaning, completeness and hallucination are
+#     the judge's job, via judge_thresholds above. Do not raise this value
+#     hoping to catch semantic errors; it will only start rejecting good
+#     translations.
+semantic_similarity_threshold: 0.80
+
+paths:
+  # The vocabulary corpus (158,490) plus the entity corpus (41,675). Entity rows
+  # carry an `entities` list, which pipeline/validation.py uses to verify the
+  # planted strings survived translation -- see entities_preserved(). Rows
+  # already accepted are keyed by sentence_id in state.json and are skipped, so
+  # pointing here re-runs nothing that has already been paid for.
+  input_file: input/english_sentences.with_entities.jsonl
+  prompts_dir: prompts
+  # {lang} is replaced with the target language code at run time, so two
+  # languages can never share a state file or overwrite each other's exports.
+  # te-IN deliberately keeps the original un-suffixed paths: its 200,165 rows
+  # are already there and moving them would orphan the finished corpus.
+  data_raw: data/{lang}/raw
+  data_processed: data/{lang}/processed
+  data_rejected: data/{lang}/rejected
+  data_final: data/{lang}/final
+  logs_dir: logs
+  state_file: data/{lang}/state.json
+
+retry:
+  # Per-call retry, inside a worker thread. Vertex answers sustained load with
+  # 429 RESOURCE_EXHAUSTED, which clears on its own, so this backs off further
+  # than a single transient blip would need. Permanent failures (bad
+  # credentials, missing permission, unknown model) are not retried at all --
+  # see pipeline/retry.py.
+  max_api_attempts: 6
+  base_backoff_seconds: 2.0
+  max_backoff_seconds: 60.0
+
+logging:
+  level: INFO
+  file: pipeline.{lang}.log

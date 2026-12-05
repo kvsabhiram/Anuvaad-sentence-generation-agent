@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: No data, logs or secrets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python scripts/check_repo_hygiene.py --verbose
+
+  test:
+    name: Lint + offline tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - name: Install (light: no torch, no model weights)
+        run: pip install -r requirements-dev.txt
+      - name: Lint
+        run: ruff check .
+      - name: Byte-compile both pipelines
+        run: python -m compileall -q sentence_generation sentence_translation scripts
+      - name: Contracts, examples and repo guarantees
+        run: python -m pytest tests
+      - name: Translation pipeline regression suite (fake Vertex client, no network)
+        working-directory: sentence_translation
+        env:
+          GOOGLE_CLOUD_PROJECT: ci-placeholder
+        run: python tests/test_multilang.py
+      - name: Free demo - entity corpus preview (no credentials)
+        working-directory: sentence_generation
+        run: python main_entities.py --preview --limit 12
+      - name: Free demo - chat seed preview on the shipped samples (no credentials)
+        working-directory: sentence_generation
+        run: >
+          python main_chat.py --language hi-IN --preview
+          --general-csv ../examples/generation/chat_general_seeds.sample.csv
+          --offensive-csv ../examples/generation/chat_offensive_seeds.sample.csv

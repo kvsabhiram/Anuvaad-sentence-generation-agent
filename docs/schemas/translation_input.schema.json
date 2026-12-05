@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Translation input (English sentence)",
+  "description": "One English sentence to translate. One JSON object per line of sentence_translation/input/english_sentences.jsonl. Output of the generation stage is accepted as-is: word sentences use `sentence`, entity sentences use `english_sentence`; either works.",
+  "type": "object",
+  "required": ["sentence_id"],
+  "anyOf": [{"required": ["sentence"]}, {"required": ["english_sentence"]}],
+  "properties": {
+    "sentence_id": {"type": ["string", "integer"], "description": "Must be unique across the file. State is keyed by it, so a repeated id would pair a translation with the wrong English sentence; the run refuses to start if any repeats."},
+    "sentence": {"type": "string", "minLength": 1},
+    "english_sentence": {"type": "string", "minLength": 1},
+    "row_id": {"type": ["integer", "string"], "description": "Groups a word's sibling sentences for near-duplicate detection. A non-integer gets a synthetic unique negative id."},
+    "domain": {"type": "string"},
+    "category": {"type": "string"},
+    "word": {"type": "string"},
+    "entities": {
+      "type": "array",
+      "description": "Present on entity rows. Each planted string is verified to survive translation under its policy.",
+      "items": {
+        "type": "object",
+        "required": ["text", "policy"],
+        "properties": {
+          "category": {"type": "string"},
+          "variant": {"type": "string"},
+          "text": {"type": "string"},
+          "policy": {"enum": ["exact", "digits"]}
+        }
+      }
+    }
+  }
+}

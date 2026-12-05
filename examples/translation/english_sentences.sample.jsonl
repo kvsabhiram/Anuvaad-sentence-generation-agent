@@ -1,0 +1,4 @@
+{"sentence_id": "demo_001", "row_id": 1, "domain": "Shopping", "category": "Shopping Term", "word": "Checkout", "sentence": "The checkout line moved quickly because three extra counters were opened."}
+{"sentence_id": "demo_002", "row_id": 1, "domain": "Shopping", "category": "Shopping Term", "word": "Checkout", "sentence": "Please complete the checkout before the offer expires at midnight."}
+{"sentence_id": "demo_003", "row_id": 2, "domain": "Transport", "category": "Railway Term", "word": "Platform", "sentence": "The Chennai Express will arrive at platform number four."}
+{"sentence_id": "demo_phone_01", "row_id": "demo_phone_01", "domain": "entities", "category": "phone_numbers", "word": "+91 98765 43210", "english_sentence": "For any delivery issue, please call our support team at +91 98765 43210.", "entities": [{"category": "phone_numbers", "variant": "mobile_e164", "text": "+91 98765 43210", "policy": "digits"}]}

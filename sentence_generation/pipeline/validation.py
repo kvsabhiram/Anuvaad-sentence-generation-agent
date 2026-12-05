@@ -16,6 +16,7 @@ embedding/similarity.py, which pipeline/orchestrator.py calls directly.
 
 from __future__ import annotations
 
+import math
 import re
 
 DIMENSION_KEYS = [
@@ -73,6 +74,19 @@ def validate_generated_sentence(sentence_record: dict, word: str) -> tuple[bool,
     return True, ""
 
 
+def _as_score(value) -> float | None:
+    """A usable judge score, or None. Rejects null, text, booleans and NaN/inf --
+    NaN matters most: every comparison with it is False, so a NaN score would
+    sail past every `score < threshold` check and PASS the gate."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def compute_decision(scores: dict, thresholds: dict) -> tuple[str, float, str]:
     """Recompute PASS/FAIL deterministically from per-dimension scores.
 
@@ -84,13 +98,16 @@ def compute_decision(scores: dict, thresholds: dict) -> tuple[str, float, str]:
     if missing:
         return "FAIL", 0.0, f"judge response missing dimension(s): {missing}"
 
-    values = [float(scores[k]) for k in DIMENSION_KEYS]
-    overall_score = sum(values) / len(values)
+    values = {k: _as_score(scores[k]) for k in DIMENSION_KEYS}
+    unusable = [k for k, v in values.items() if v is None]
+    if unusable:
+        return "FAIL", 0.0, f"judge returned non-numeric score(s): {unusable}"
+    overall_score = sum(values.values()) / len(values)
 
     failed_dims = [
-        f"{dim} {scores[dim]:.2f} < {thresholds[dim]:.2f}"
+        f"{dim} {values[dim]:.2f} < {thresholds[dim]:.2f}"
         for dim in DIMENSION_KEYS
-        if dim in thresholds and float(scores[dim]) < thresholds[dim]
+        if dim in thresholds and values[dim] < thresholds[dim]
     ]
     if failed_dims:
         return "FAIL", overall_score, "; ".join(failed_dims)

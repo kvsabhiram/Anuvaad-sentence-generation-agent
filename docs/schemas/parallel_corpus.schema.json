@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Parallel corpus pair (the shippable dataset)",
+  "description": "One English->target sentence pair: the thing you hand to a training job. Built from the audit export by sentence_translation/tools/build_dataset.py, one file per language (anuvaad_en_<xx>.jsonl). All 19 shipped language files share exactly this 13-field schema. Files are aligned on sentence_id: a row present in two languages is the same English sentence. NOTE: `telugu_sentence` / `telugu_romanized` are legacy names; they hold the target language, whatever it is.",
+  "type": "object",
+  "required": ["sentence_id", "row_id", "domain", "category", "word", "english_sentence", "telugu_sentence", "telugu_romanized", "translation_model", "judge_model", "quality", "quality_reason", "romanization_clean"],
+  "additionalProperties": false,
+  "properties": {
+    "sentence_id": {"type": "string", "description": "Unique within a file; joins the same English sentence across languages."},
+    "row_id": {"type": "integer", "description": "Groups the sentences that share one vocabulary word. Negative for entity rows."},
+    "domain": {"type": "string", "description": "'entities' marks the entity-bearing subset (names, IDs, amounts, URLs)."},
+    "category": {"type": "string"},
+    "word": {"type": "string"},
+    "english_sentence": {"type": "string", "minLength": 1},
+    "telugu_sentence": {"type": "string", "minLength": 1},
+    "telugu_romanized": {"type": ["string", "null"]},
+    "translation_model": {"type": ["string", "null"]},
+    "judge_model": {"type": ["string", "null"]},
+    "quality": {"enum": ["accepted", "below_threshold"], "description": "accepted: passed every gate. below_threshold: only present when built with --include-unresolved."},
+    "quality_reason": {"type": "string", "description": "Empty for accepted rows."},
+    "romanization_clean": {"type": "boolean", "description": "True when a romanization exists and contains no target-script characters."}
+  }
+}

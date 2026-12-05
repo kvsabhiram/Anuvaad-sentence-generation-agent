@@ -1,60 +1,42 @@
-"""Gemini translator, used in two different modes by two different tiers.
+"""Gemini translator on Vertex AI, shared by both translation tiers.
 
-Tier 2 (translate_batch, synchronous): escalation for sentences that failed QC.
-A dedicated MT endpoint is effectively deterministic, so re-calling it with the
-same input returns the same failing translation -- a retry there changes
-nothing. Gemini is a genuinely different translator AND can consume the context
-a fixed-parameter MT endpoint has no field for (domain, category, target word)
-via prompts/translator.txt. The escalation set is a small fraction of
-the corpus, so batch-job overhead would cost more wall-clock than it saves.
+Tier 1 translates the whole corpus; Tier 2 re-translates the sentences Tier 1
+got wrong. Both use the same prompt and the same parser, so they cannot drift
+apart in how they read a translation out of a response -- only the model and
+the chunk size differ, and both come from config.
 
-Tier 1 (submit_translation_batch_job + fetch_translation_batch_results, async):
-the whole-corpus pass, on Gemini's Batch API at roughly half the synchronous
-price. Same prompt and same parser as Tier 2 -- only the model, the submission
-mechanism and the chunk size differ, so the two tiers cannot drift apart in how
-they read a translation out of a response.
+The two tiers deliberately run DIFFERENT models (flash-lite for Tier 1, a
+stronger model for Tier 2): a sentence Tier 1 got wrong is a hard case for
+that model, and a stronger model is a better bet than rerolling the same one.
 
-The two tiers deliberately run DIFFERENT models (config sets flash-lite for
-Tier 1 and a stronger model for Tier 2) so that escalation actually upgrades the
-translator instead of re-asking the same model the same question at
-temperature 0, which returns the same failing answer.
+Every call is synchronous. Vertex batch prediction does not accept inline
+requests -- only GCS or BigQuery sources -- so the orchestrator gets throughput
+by running these calls on a thread pool instead.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
-import time
+import re
 
-from google import genai
 from google.genai import types
 
+from agents.vertex_client import (
+    block_reason,
+    build_thinking_config,
+    get_client,
+    truncation_reason,
+)
+import pipeline.language as language_registry
 from pipeline.retry import call_with_backoff
 
 logger = logging.getLogger("agents.translator_gemini")
 
-TERMINAL_JOB_STATES = (
-    "JOB_STATE_SUCCEEDED",
-    "JOB_STATE_FAILED",
-    "JOB_STATE_CANCELLED",
-    "JOB_STATE_EXPIRED",
-    "JOB_STATE_PARTIALLY_SUCCEEDED",
-)
 
-_client: genai.Client | None = None
-
-
-def _get_client() -> genai.Client:
-    global _client
-    if _client is None:
-        api_key = os.environ.get("GEMINI_API_KEY")
-        if not api_key:
-            raise RuntimeError("GEMINI_API_KEY is not set in the environment")
-        _client = genai.Client(api_key=api_key)
-    return _client
-
-
+@functools.lru_cache(maxsize=None)
 def load_system_prompt(prompts_dir: str) -> str:
     path = os.path.join(prompts_dir, "translator.txt")
     with open(path, "r", encoding="utf-8") as f:
@@ -81,15 +63,49 @@ def _build_user_message(records: list[dict]) -> str:
     )
 
 
+def loads_tolerant(raw_text: str):
+    """json.loads, with one narrow repair attempt for a fault these models make.
+
+    gemini-3.5-flash-lite intermittently emits JavaScript object syntax instead
+    of JSON -- unquoted keys:
+
+        {"translations": [{ sentence_id: "6516_5", translation: "..." }]}
+
+    response_mime_type="application/json" does not prevent it. On the Hindi run
+    this cost 144 chunk failures and abandoned 2 chunks outright, and the rate
+    grew as the run went on.
+
+    The repair only quotes bare identifier keys, and is accepted ONLY if the
+    result parses. That self-check is what makes a regex safe here: if it
+    mangles a string containing a colon, the parse fails again and the caller
+    falls through to its normal retry path, exactly as before.
+    """
+    try:
+        return json.loads(raw_text), False
+    except json.JSONDecodeError:
+        pass
+    repaired = re.sub(r'([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*):',
+                      r'\1"\2"\3:', raw_text)
+    try:
+        return json.loads(repaired), True
+    except json.JSONDecodeError:
+        return None, False
+
+
 def _parse_translations(raw_text: str, records: list[dict]) -> dict[str, str]:
     """Returns {sentence_id: telugu_sentence} for whatever parsed cleanly.
     Records the model dropped or marked FAILED are simply absent -- the caller
     treats a missing sentence_id as an unresolved sentence."""
-    try:
-        parsed = json.loads(raw_text)
-        items = parsed["translations"] if isinstance(parsed, dict) and "translations" in parsed else parsed
-    except (json.JSONDecodeError, KeyError, TypeError):
+    parsed, repaired = loads_tolerant(raw_text)
+    if parsed is None:
         logger.error("translator returned invalid JSON: %s", raw_text[:500])
+        return {}
+    if repaired:
+        logger.warning("translator emitted unquoted JSON keys; repaired")
+    try:
+        items = parsed["translations"] if isinstance(parsed, dict) and "translations" in parsed else parsed
+    except (KeyError, TypeError):
+        logger.error("translator returned unexpected JSON: %s", raw_text[:300])
         return {}
 
     if isinstance(items, dict):
@@ -103,7 +119,12 @@ def _parse_translations(raw_text: str, records: list[dict]) -> dict[str, str]:
         if not isinstance(item, dict):
             continue
         sid = item.get("sentence_id")
-        telugu = item.get("telugu_sentence")
+        # "translation", not "telugu_sentence": the field used to be named for
+        # Telugu, and asking a model to translate into Hindi while emitting a
+        # key called telugu_sentence made gemini-2.5-flash return the key with
+        # an empty value for all 12 escalated sentences in the Hindi pilot.
+        # The old name is still accepted so nothing already produced breaks.
+        telugu = item.get("translation") or item.get("telugu_sentence")
         if sid and telugu and str(telugu).strip():
             out[str(sid)] = str(telugu).strip()
         elif sid:
@@ -111,139 +132,100 @@ def _parse_translations(raw_text: str, records: list[dict]) -> dict[str, str]:
     return out
 
 
-def _generation_config(tier_cfg: dict, system_prompt: str) -> types.GenerateContentConfig:
-    """Shared by the synchronous and batch paths so a change to decoding
-    settings cannot apply to one tier and silently miss the other."""
+def _generation_config(tier_cfg: dict, system_prompt: str, tier: str) -> types.GenerateContentConfig:
     kwargs = dict(
         system_instruction=system_prompt,
         temperature=tier_cfg.get("temperature", 0.0),
         max_output_tokens=tier_cfg.get("max_output_tokens", 8192),
         response_mime_type="application/json",
     )
-    thinking_level = tier_cfg.get("thinking_level")
-    if thinking_level:
-        kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
+    thinking = build_thinking_config(tier_cfg, f"translation.{tier}")
+    if thinking is not None:
+        kwargs["thinking_config"] = thinking
     return types.GenerateContentConfig(**kwargs)
 
 
-def translate_batch(records: list[dict], config: dict, prompts_dir: str) -> dict[str, str]:
-    """records: [{sentence_id, domain, category, word, english_sentence}, ...].
-    Returns {sentence_id: telugu_sentence}."""
+def check_config(config: dict, prompts_dir: str) -> None:
+    """Raise now, on the main thread, for anything every chunk would hit: a
+    missing prompt file, an unrendered placeholder, or a generation setting the
+    SDK rejects."""
+    system_prompt = language_registry.render_prompt(
+        load_system_prompt(prompts_dir), config["_language"])
+    # A surviving placeholder means the prompt would reach the model saying
+    # "{{LANGUAGE}}", which produces confident output in the wrong language.
+    if "{{" in system_prompt:
+        raise ValueError(
+            f"translator prompt still has an unrendered placeholder: "
+            f"{system_prompt[system_prompt.index('{{'):][:40]!r}")
+    for tier in ("tier1", "tier2"):
+        _generation_config(config["translation"][tier], system_prompt, tier)
+
+
+def translate_chunk(records: list[dict], config: dict, prompts_dir: str, tier: str) -> dict[str, str]:
+    """Translate one chunk with the model configured for `tier` ("tier1"/"tier2").
+
+    records: [{sentence_id, domain, category, word, english_sentence}, ...].
+    Returns {sentence_id: telugu_sentence}.
+
+    Raises only when the CALL fails (after retries), so the orchestrator can
+    tell an infrastructure failure -- which must not cost the sentence an
+    attempt -- from a model that answered but dropped or refused a sentence.
+    Only a genuine refusal (see vertex_client.block_reason) counts as an answer;
+    any other empty response is retried like a network failure.
+    """
     if not records:
         return {}
 
-    tier2_cfg = config["translation"]["tier2"]
+    tier_cfg = config["translation"][tier]
     retry_cfg = config.get("retry", {})
-    system_prompt = load_system_prompt(prompts_dir)
+    system_prompt = language_registry.render_prompt(
+        load_system_prompt(prompts_dir), config["_language"])
     user_message = _build_user_message(records)
+    client = get_client(config)
 
-    def _call() -> str:
-        client = _get_client()
+    def _call():
         response = client.models.generate_content(
-            model=tier2_cfg["model"],
+            model=tier_cfg["model"],
             contents=user_message,
-            config=_generation_config(tier2_cfg, system_prompt),
+            config=_generation_config(tier_cfg, system_prompt, tier),
         )
+        truncated = truncation_reason(response)
+        if truncated:
+            # Not a refusal and not an answer: retry it, and if it never
+            # recovers let the chunk fail so no sentence is charged for it.
+            raise RuntimeError(f"{tier} translator {truncated}")
+        blocked = block_reason(response)
         if not response.text:
-            raise RuntimeError("empty response from tier-2 translator")
-        return response.text
+            if blocked is None:
+                raise RuntimeError(f"{tier} translator returned an empty response that was not a refusal")
+            logger.warning("%s translator refused %d sentence(s): %s", tier, len(records), blocked)
+            return {}
 
-    raw_text = call_with_backoff(
+        translations = _parse_translations(response.text, records)
+        if not translations:
+            # Text that yields NOT ONE translation is malformed output, not an
+            # answer. A model that really answered names at least one sentence,
+            # even when it declines the rest (it reports those per sentence,
+            # with a reason, and those still parse).
+            #
+            # Parsing has to happen in here, inside the retry, because of what
+            # the alternative costs. Truncation is the usual cause and
+            # truncation_reason catches most of it -- but on 2026-09-18 a
+            # gemini-2.5-flash response came back cut off mid-string WITHOUT
+            # MAX_TOKENS as its finish reason, so the check above passed it
+            # through. Downstream, "no translations" is indistinguishable from
+            # "the model dropped every sentence", and all 25 sentences in that
+            # chunk were charged an attempt and written off to needs_review for
+            # a malformed response that was nobody's fault but the API's.
+            raise RuntimeError(
+                f"{tier} translator returned text that parsed to no translations "
+                f"for any of {len(records)} sentence(s)"
+            )
+        return translations
+
+    return call_with_backoff(
         _call,
         max_attempts=retry_cfg.get("max_api_attempts", 4),
         base_backoff_seconds=retry_cfg.get("base_backoff_seconds", 2.0),
         max_backoff_seconds=retry_cfg.get("max_backoff_seconds", 30.0),
     )
-    return _parse_translations(raw_text, records)
-
-
-# --- Tier 1: Gemini Batch Mode (async, ~50% cheaper than the call above) -----
-
-def submit_translation_batch_job(chunks: list[list[dict]], config: dict, prompts_dir: str) -> str:
-    """chunks: a list of record-lists, each shaped like one translate_batch()
-    input. Submits them as a single Batch Mode job and returns the job name
-    immediately, without waiting for completion."""
-    client = _get_client()
-    tier1_cfg = config["translation"]["tier1"]
-    system_prompt = load_system_prompt(prompts_dir)
-
-    requests_ = [
-        types.InlinedRequest(
-            model=tier1_cfg["model"],
-            contents=_build_user_message(records),
-            metadata={"chunk_id": f"chunk-{i}"},
-            config=_generation_config(tier1_cfg, system_prompt),
-        )
-        for i, records in enumerate(chunks)
-    ]
-
-    job = client.batches.create(
-        model=tier1_cfg["model"],
-        src=requests_,
-        config=types.CreateBatchJobConfig(display_name="tier1-translation"),
-    )
-    logger.info("submitted tier-1 translation batch job %s with %d chunk(s)", job.name, len(requests_))
-    return job.name
-
-
-def check_batch_status(job_name: str):
-    """Single non-blocking status check, for a caller managing several
-    concurrent jobs itself."""
-    client = _get_client()
-    job = client.batches.get(name=job_name)
-    logger.info("tier-1 batch %s state=%s stats=%s", job_name, job.state, job.completion_stats)
-    return job
-
-
-def poll_translation_batch_job(job_name: str, poll_interval_seconds: int = 30, timeout_seconds: int = 24 * 3600):
-    """Blocks until the job reaches a terminal state. Safe to call again after a
-    process restart with the same job_name -- it reconnects to the existing job."""
-    t0 = time.time()
-    while True:
-        job = check_batch_status(job_name)
-        if is_terminal(job):
-            return job
-        if time.time() - t0 > timeout_seconds:
-            raise TimeoutError(f"tier-1 batch job {job_name} did not finish within {timeout_seconds}s")
-        time.sleep(poll_interval_seconds)
-
-
-def is_terminal(job) -> bool:
-    return job.state.name in TERMINAL_JOB_STATES
-
-
-def is_batch_usable(job) -> bool:
-    """SUCCEEDED and PARTIALLY_SUCCEEDED both carry results worth reading.
-
-    Treating PARTIALLY_SUCCEEDED as a total failure throws away every chunk in
-    the job that DID succeed -- and then pays to redo them. The per-response
-    error handling in the fetch functions below already skips the individual
-    chunks that failed, so reading a partial job is safe.
-    """
-    return job.state.name in ("JOB_STATE_SUCCEEDED", "JOB_STATE_PARTIALLY_SUCCEEDED")
-
-
-def fetch_translation_batch_results(job, chunks: list[list[dict]]) -> dict[str, str]:
-    """Returns {sentence_id: telugu_sentence} merged across every chunk that came
-    back. Failed or dropped chunks are simply absent, and the caller treats a
-    missing sentence_id as an unresolved sentence rather than an empty one."""
-    results: dict[str, str] = {}
-    if not (job.dest and job.dest.inlined_responses):
-        logger.error("tier-1 batch job %s produced no inlined_responses (dest=%s)", job.name, job.dest)
-        return results
-
-    for r in job.dest.inlined_responses:
-        chunk_id = (r.metadata or {}).get("chunk_id")
-        if chunk_id is None:
-            continue
-        idx = int(chunk_id.split("-", 1)[1])
-        records = chunks[idx]
-        if r.error:
-            logger.error("tier-1 batch chunk %s errored: %s", chunk_id, r.error)
-            continue
-        text = r.response.text if r.response else None
-        if not text:
-            logger.error("tier-1 batch chunk %s had empty response", chunk_id)
-            continue
-        results.update(_parse_translations(text, records))
-    return results

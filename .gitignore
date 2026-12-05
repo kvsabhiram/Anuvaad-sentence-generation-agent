@@ -1,17 +1,98 @@
-# secrets
+# =============================================================================
+# Anuvaad Forge -- what must NEVER be committed
+#
+# This repository ships CODE, PROMPTS, CONFIG, DOCS and a few tiny hand-written
+# EXAMPLES. It never ships corpora, run state, logs, model caches or secrets.
+# `scripts/check_repo_hygiene.py` enforces this (locally via `make hygiene`,
+# and on every push in CI), so a careless `git add .` cannot slip data in.
+# =============================================================================
+
+# --- Secrets & credentials --------------------------------------------------
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*.json
+service-account*.json
+application_default_credentials.json
+client_secret*.json
+secrets/
+# local, private list of extra strings the hygiene check must never see
+.hygiene-denylist
 
-# python
-__pycache__/
-*.pyc
-.venv/
-
-# local tooling
-.claude/
-
-# logs
-logs/
-
-# generated data/outputs
+# --- Data: inputs, corpora, run outputs -------------------------------------
+# Every pipeline reads from <project>/input/ and writes to <project>/data/.
 data/
 input/
+output/
+outputs/
+# datasets that have lived at the repo root
+final-data_set/
+chat-dataset/
+chating_data/
+# tabular / record formats
+*.jsonl
+*.csv
+*.tsv
+*.xlsx
+*.xls
+*.parquet
+*.arrow
+# archives
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.gz
+*.7z
+*.rar
+# resumable run state and its backups
+state.json
+state.*.json
+*.pre-*.json
+*.pre-*.jsonl
+
+# ...except the tiny hand-written examples that document each contract
+!examples/**/*.csv
+!examples/**/*.jsonl
+
+# --- Logs --------------------------------------------------------------------
+logs/
+*.log
+*.pid
+nohup.out
+
+# --- Python ------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# --- Model weights & caches --------------------------------------------------
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.onnx
+.cache/
+
+# --- Editor / OS / tooling ---------------------------------------------------
+.claude/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+scratch/
+tmp/
